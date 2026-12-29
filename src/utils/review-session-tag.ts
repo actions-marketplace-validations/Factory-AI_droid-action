@@ -1,3 +1,6 @@
+import { spawnSync } from "node:child_process";
+import { lstatSync, realpathSync } from "node:fs";
+import path from "node:path";
 import { quote as quoteShellArgs } from "shell-quote";
 import { DroidRunType } from "../run-type";
 
@@ -9,10 +12,15 @@ import { DroidRunType } from "../run-type";
  */
 export const REVIEW_SESSION_TAG_NAME = "code-review";
 
-export type ReviewPass = "candidates" | "validator";
+export type ReviewPass = "candidates" | "validator" | "full";
 export type ReviewType = "code" | "security";
-export type ReviewPlatform = "github" | "gitlab";
+export type ReviewPlatform = "github" | "gitlab" | "bitbucket" | "azure-devops";
 
+/**
+ * Every value is a string: `droid exec` validates `--tag` metadata as a
+ * string-to-string record and refuses to start on anything else, booleans
+ * included.
+ */
 export type ReviewSessionTagMetadata = {
   pass: ReviewPass;
   reviewType: ReviewType;
@@ -21,10 +29,20 @@ export type ReviewSessionTagMetadata = {
   repo: string;
   /** PR number on GitHub, MR iid on GitLab. */
   pr: string;
+  /**
+   * Code reviews only, on single-pass ("full") and both two-pass passes:
+   * "true" when the review spawns the `security-reviewer` subagent. That
+   * subagent's session carries only the CLI's `subagent` tag, so this is
+   * the run-level record that part of the review's spend is security work.
+   * Absent when `reviewType` is "security".
+   */
+  securityReview?: "true" | "false";
   /** `GITHUB_RUN_ID` / `CI_JOB_ID`; shared by both passes of one run. */
   runId?: string;
   /** `GITHUB_RUN_ATTEMPT`; re-runs of the same run id get distinct sessions. */
   runAttempt?: string;
+  /** Full action runtime commit; absent when no supported provenance is available. */
+  actionSha?: string;
 };
 
 export type ReviewSessionTag = {
@@ -38,9 +56,55 @@ export type ReviewSessionTagInput = {
   platform: ReviewPlatform;
   repo: string;
   pr: number | string;
+  securityReview: boolean;
   runId?: string | null;
   runAttempt?: string | null;
+  actionSha?: string;
 };
+
+function fullCommitSha(value: string | undefined): string | undefined {
+  return value?.length === 40 && /^[0-9a-f]+$/i.test(value)
+    ? value.toLowerCase()
+    : undefined;
+}
+
+/** Read only the dedicated action checkout, never a discovered parent repo. */
+export function actionCheckoutSha(
+  actionDir: string | undefined,
+  reviewedDir?: string,
+): string | undefined {
+  if (!actionDir || !path.isAbsolute(actionDir)) return undefined;
+  try {
+    const root = realpathSync(actionDir);
+    const gitEntry = lstatSync(path.join(root, ".git"));
+    if (!gitEntry.isDirectory() && !gitEntry.isFile()) return undefined;
+    if (reviewedDir && root === realpathSync(reviewedDir)) return undefined;
+
+    function git(...args: string[]): string | undefined {
+      const result = spawnSync("git", ["-C", root, "rev-parse", ...args], {
+        // In particular, do not inherit GIT_DIR/GIT_WORK_TREE or provider credentials.
+        env: {
+          PATH: process.env.PATH,
+          SystemRoot: process.env.SystemRoot,
+          GIT_ALLOW_PROTOCOL: "",
+          GIT_NO_LAZY_FETCH: "1",
+          GIT_NO_REPLACE_OBJECTS: "1",
+        },
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 2000,
+      });
+      return result.status === 0 ? result.stdout.trimEnd() : undefined;
+    }
+
+    const topLevel = git("--show-toplevel");
+    if (!topLevel || realpathSync(topLevel) !== root) return undefined;
+    return fullCommitSha(git("--verify", "HEAD^{commit}"));
+  } catch {
+    // Missing or unreadable provenance must not prevent a review.
+    return undefined;
+  }
+}
 
 export function reviewTypeForRunType(
   runType: DroidRunType | null | undefined,
@@ -58,12 +122,17 @@ export function buildReviewSessionTag(
     repo: input.repo,
     pr: String(input.pr),
   };
+  if (input.reviewType === "code") {
+    metadata.securityReview = input.securityReview ? "true" : "false";
+  }
   if (input.runId) {
     metadata.runId = input.runId;
   }
   if (input.runAttempt) {
     metadata.runAttempt = input.runAttempt;
   }
+  const actionSha = fullCommitSha(input.actionSha);
+  if (actionSha) metadata.actionSha = actionSha;
   return { name: REVIEW_SESSION_TAG_NAME, metadata };
 }
 
@@ -77,8 +146,11 @@ export function formatReviewSessionTagArg(tag: ReviewSessionTag): string {
 }
 
 /**
- * The `--tag` fragment for a GitHub Actions review pass. The run attempt is
- * not part of the parsed context, so it is read from the runner environment.
+ * The `--tag` fragment for a GitHub Actions review pass. The run attempt and
+ * the security review flag are not part of the parsed context, so they
+ * are read from the runner environment. SECURITY_REVIEW_ENABLED is the same
+ * variable the prompt templates read, and it reaches the validator step
+ * through GITHUB_ENV, so both passes of a run agree with the prompt.
  */
 export function githubReviewSessionTagArg(input: {
   pass: ReviewPass;
@@ -96,8 +168,12 @@ export function githubReviewSessionTagArg(input: {
       platform: "github",
       repo: `${input.context.repository.owner}/${input.context.repository.repo}`,
       pr: input.context.entityNumber,
+      securityReview: process.env.SECURITY_REVIEW_ENABLED === "true",
       runId: input.context.runId,
       runAttempt: process.env.GITHUB_RUN_ATTEMPT,
+      // The composite supplies its own requested ref. GitHub documents full
+      // commit pins; its mutable selectors do not identify the archive commit.
+      actionSha: process.env.DROID_GITHUB_ACTION_REF,
     }),
   );
 }

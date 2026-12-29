@@ -3,7 +3,7 @@
  * prompts read from disk:
  *
  *   - mr.diff               : concatenated unified diff for every changed file
- *   - existing_comments.json : array of notes already on the MR (system+human)
+ *   - existing_comments.json : MR notes from active writers or this token's user
  *   - mr_description.txt    : MR title + description
  *
  * These mirror the artifacts the GitHub Action precomputes
@@ -18,6 +18,7 @@ import { writeReviewArtifacts } from "../../core/review/artifacts/write";
 import type { ReviewArtifactPaths } from "../../core/review/artifacts/types";
 import type { GitlabClient } from "../api/client";
 import type { GitlabMr, GitlabMrChanges, GitlabNote } from "../types";
+import { gitlabNoteForModel, GitlabNoteTrust } from "./note-trust";
 
 export type GitlabReviewArtifactPaths = ReviewArtifactPaths;
 
@@ -32,7 +33,23 @@ export type ComputeReviewArtifactsOptions = {
   projectId: string | number;
   mrIid: number;
   outDir: string;
+  mr?: GitlabMr;
+  changes?: GitlabMrChanges;
+  notes?: GitlabNote[];
+  noteTrust?: GitlabNoteTrust;
 };
+
+function patchPath(value: string): string {
+  if (!/[^\x21-\x7e]|["\\]/.test(value)) return value;
+  // Git quoted paths use bytewise octal escapes, not JSON Unicode escapes.
+  const escaped = Array.from(Buffer.from(value), (byte) => {
+    if (byte === 34 || byte === 92) return `\\${String.fromCharCode(byte)}`;
+    return byte < 32 || byte >= 127
+      ? `\\${byte.toString(8).padStart(3, "0")}`
+      : String.fromCharCode(byte);
+  }).join("");
+  return `"${escaped}"`;
+}
 
 export function buildDiffContent(changes: GitlabMrChanges): string {
   const files = changes.changes ?? [];
@@ -43,8 +60,17 @@ export function buildDiffContent(changes: GitlabMrChanges): string {
     .map((c) => {
       const oldPath = c.old_path || c.new_path;
       const newPath = c.new_path || c.old_path;
-      const header = `diff --git a/${oldPath} b/${newPath}`;
-      return `${header}\n${c.diff}`;
+      const oldFile = patchPath(`a/${oldPath}`);
+      const newFile = patchPath(`b/${newPath}`);
+      const header = `diff --git ${oldFile} ${newFile}`;
+      // GitLab returns hunks without file headers; the shared old-side
+      // eligibility parser needs them. No-hunk patches remain ineligible.
+      const fileHeaders =
+        /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/m.test(c.diff) &&
+        !c.diff.startsWith("--- ")
+          ? `--- ${c.new_file ? "/dev/null" : oldFile}\n+++ ${c.deleted_file ? "/dev/null" : newFile}\n`
+          : "";
+      return `${header}\n${fileHeaders}${c.diff}`;
     })
     .join("\n");
 }
@@ -60,17 +86,19 @@ export async function computeReviewArtifacts(
 ): Promise<GitlabReviewArtifacts> {
   const { client, projectId, mrIid, outDir } = opts;
 
-  const [mr, changes, notes] = await Promise.all([
-    client.getMr(projectId, mrIid),
-    client.getMrChanges(projectId, mrIid),
-    client.listNotes(projectId, mrIid),
+  const [mr, changes, rawNotes] = await Promise.all([
+    opts.mr ?? client.getMr(projectId, mrIid),
+    opts.changes ?? client.getMrChanges(projectId, mrIid),
+    opts.notes ?? client.listNotes(projectId, mrIid),
   ]);
+  const noteTrust = opts.noteTrust ?? new GitlabNoteTrust(client, projectId);
+  const notes = await noteTrust.filter(rawNotes);
 
   const paths = await writeReviewArtifacts(
     outDir,
     {
       diff: buildDiffContent(changes),
-      comments: notes,
+      comments: notes.map(gitlabNoteForModel),
       description: buildDescriptionContent(mr),
     },
     {

@@ -11,12 +11,23 @@ import {
   isPullRequestReviewCommentEvent,
   isEntityContext,
 } from "../github/context";
-import { GITHUB_SERVER_URL } from "../github/api/config";
+import { githubJobUrl } from "../github/api/config";
 
 import { updateDroidComment } from "../github/operations/comments/update-droid-comment";
 import { fetchDroidComment } from "../github/operations/comments/fetch-droid-comment";
 import { readReviewPostOutcome } from "../core/review/tracking/results";
 import { parsePrValidationRunType } from "../run-type";
+import {
+  finishReviewLifecycle,
+  loadBoundReviewLifecycle,
+  selectStepError,
+} from "../github/operations/review-lifecycle";
+import {
+  parseReviewErrorCode,
+  type ReviewErrorCode,
+} from "../core/review/render";
+import { isPermissionError } from "../github/operations/review-checks";
+import { redactCredentials } from "../utils/redact-credentials";
 
 export async function readReviewPostResults() {
   const filePath =
@@ -29,7 +40,7 @@ export async function readReviewPostResults() {
   return results;
 }
 
-async function run() {
+export async function run() {
   try {
     const commentId = parseInt(process.env.DROID_COMMENT_ID!);
     const githubToken = process.env.GITHUB_TOKEN!;
@@ -45,9 +56,29 @@ async function run() {
     const { owner, repo } = context.repository;
 
     const octokit = createOctokit(githubToken);
+    const lifecycle = await loadBoundReviewLifecycle(octokit);
+    if (lifecycle) {
+      if (!lifecycle.completed) {
+        const failed =
+          process.env.DROID_SUCCESS === "false" ||
+          process.env.PREPARE_SUCCESS === "false";
+        const stepError = selectStepError(process.env);
+        await finishReviewLifecycle({
+          octokit,
+          run: lifecycle,
+          error: failed
+            ? stepError.message ||
+              "The review failed. Check the job log and retry with @droid review."
+            : lifecycle.renderInput
+              ? undefined
+              : "The review stopped before validated results were posted.",
+          errorCode: failed ? stepError.code : undefined,
+        });
+      }
+      return;
+    }
 
-    const serverUrl = GITHUB_SERVER_URL;
-    const jobUrl = `${serverUrl}/${owner}/${repo}/actions/runs/${process.env.GITHUB_RUN_ID}`;
+    const jobUrl = githubJobUrl(owner, repo, process.env.GITHUB_RUN_ID);
 
     let comment;
     let isPRReviewComment = false;
@@ -78,7 +109,7 @@ async function run() {
         console.log(
           "This can happen if the comment was deleted by a user, spam filter, or another automation.",
         );
-        process.exit(0);
+        return;
       }
 
       // For non-404 errors, log debug info and fail
@@ -118,21 +149,28 @@ async function run() {
     } | null = null;
     let actionFailed = false;
     let errorDetails: string | undefined;
+    let errorCode: ReviewErrorCode | undefined;
 
     // First check if prepare step failed
     const prepareSuccess = process.env.PREPARE_SUCCESS !== "false";
     const prepareError = process.env.PREPARE_ERROR;
+    const prepareErrorCode = parseReviewErrorCode(
+      process.env.PREPARE_ERROR_CODE,
+    );
 
-    if (!prepareSuccess && prepareError) {
+    if (!prepareSuccess && (prepareError || prepareErrorCode)) {
       actionFailed = true;
-      errorDetails = prepareError;
+      errorDetails = prepareError || undefined;
+      errorCode = prepareErrorCode;
     } else {
-      const droidErrorMessage =
-        process.env.DROID_POST_ERROR_MESSAGE?.trim() ||
-        process.env.DROID_VALIDATOR_ERROR_MESSAGE?.trim() ||
-        process.env.DROID_ERROR_MESSAGE?.trim();
-      if (process.env.DROID_SUCCESS === "false" && droidErrorMessage) {
-        errorDetails = droidErrorMessage;
+      const droidStepError = selectStepError(process.env, {
+        includePrepare: false,
+      });
+      if (process.env.DROID_SUCCESS === "false") {
+        if (droidStepError.message) {
+          errorDetails = droidStepError.message;
+        }
+        errorCode = droidStepError.code;
       }
       // Check for existence of output file and parse it if available
       try {
@@ -162,7 +200,12 @@ async function run() {
         const droidSuccess = process.env.DROID_SUCCESS !== "false";
         actionFailed = !droidSuccess;
       } catch (error) {
-        console.error("Error reading output file:", error);
+        console.error(
+          "Error reading output file:",
+          redactCredentials(
+            error instanceof Error ? error.message : String(error),
+          ),
+        );
         // If we can't read the file, check for any failure markers
         actionFailed = process.env.DROID_SUCCESS === "false";
       }
@@ -181,6 +224,7 @@ async function run() {
       branchName: undefined,
       triggerUsername,
       errorDetails,
+      errorCode,
       notice: process.env.MODEL_FALLBACK_NOTE?.trim() || undefined,
       securityReviewRan: process.env.AUTOMATIC_SECURITY_REVIEW === "true",
       review,
@@ -191,6 +235,11 @@ async function run() {
     };
 
     const updatedBody = updateCommentBody(commentInput);
+    if (process.env.GITHUB_STEP_SUMMARY)
+      await fs.appendFile(
+        process.env.GITHUB_STEP_SUMMARY,
+        `${redactCredentials(updatedBody)}\n`,
+      );
 
     try {
       await updateDroidComment(octokit.rest, {
@@ -206,16 +255,32 @@ async function run() {
     } catch (updateError) {
       console.error(
         `Failed to update ${isPRReviewComment ? "PR review" : "issue"} comment:`,
-        updateError,
+        redactCredentials(
+          updateError instanceof Error
+            ? updateError.message
+            : String(updateError),
+        ),
       );
       throw updateError;
     }
 
-    process.exit(0);
+    return;
   } catch (error) {
-    console.error("Error updating comment with job link:", error);
-    process.exit(1);
+    const message = redactCredentials(
+      error instanceof Error ? error.message : String(error),
+    );
+    if (isPermissionError(error)) {
+      console.warn(
+        `Droid could not update review metadata. Check pull-requests: write permissions. ${message}`,
+      );
+      return;
+    }
+    throw new Error(message);
   }
 }
 
-run();
+if (import.meta.main)
+  run().catch((error) => {
+    console.error(error.message);
+    process.exit(1);
+  });

@@ -14,6 +14,10 @@ import {
   type ReviewComment,
 } from "../../src/mcp/github-pr-server";
 import { DroidRunType } from "../../src/run-type";
+import {
+  decodeFindingMarker,
+  decodeReviewMarker,
+} from "../../src/core/review/markers";
 
 function createOctokitStub() {
   const calls = {
@@ -33,7 +37,7 @@ function createOctokitStub() {
       pulls: {
         listReviewComments: async (...args: any[]) => {
           calls.listReview.push(args);
-          return { data: [{ id: 2 }] };
+          return { data: [{ id: 2, user: { id: 32, login: "reader" } }] };
         },
         createReview: async (...args: any[]) => {
           calls.createReview.push(args);
@@ -70,7 +74,7 @@ function createOctokitStub() {
       issues: {
         listComments: async (...args: any[]) => {
           calls.listIssue.push(args);
-          return { data: [{ id: 1 }] };
+          return { data: [{ id: 1, user: { id: 31, login: "writer" } }] };
         },
         deleteComment: async (...args: any[]) => {
           calls.deleteIssue.push(args);
@@ -127,6 +131,14 @@ function createOctokitStub() {
 describe("github-pr-server helpers", () => {
   it("lists review and issue comments", async () => {
     const { client, calls } = createOctokitStub();
+    client.rest.repos = {
+      getCollaboratorPermissionLevel: async ({ username }) => ({
+        data: {
+          permission: username === "writer" ? "write" : "read",
+          user: { id: username === "writer" ? 31 : 32, login: username },
+        },
+      }),
+    };
 
     const result = await listReviewAndIssueComments({
       owner: "owner",
@@ -148,8 +160,66 @@ describe("github-pr-server helpers", () => {
       pull_number: 42,
       per_page: 50,
     });
-    expect(result.issueComments).toEqual([{ id: 1 }]);
-    expect(result.reviewComments).toEqual([{ id: 2 }]);
+    expect(result.issueComments).toEqual([
+      { id: 1, user: { id: 31, login: "writer" } },
+    ]);
+    expect(result.reviewComments).toEqual([]);
+  });
+
+  it("keeps one page per collection and refreshes permissions across list calls", async () => {
+    const { client, calls } = createOctokitStub();
+    const user = { id: 30, login: "writer" };
+    const checks: string[] = [];
+    let permission = "write";
+    client.rest.repos = {
+      getCollaboratorPermissionLevel: async ({ username }) => {
+        checks.push(username);
+        return { data: { user, permission } };
+      },
+    };
+    client.rest.issues.listComments = async (args) => (
+      calls.listIssue.push([args]),
+      {
+        data: [{ user, body: "verified issue" }],
+      }
+    );
+    client.rest.pulls.listReviewComments = async (args) => (
+      calls.listReview.push([args]),
+      {
+        data: [{ user, body: "verified inline" }],
+      }
+    );
+    const options = {
+      owner: "owner",
+      repo: "repo",
+      prNumber: 42,
+      octokit: client,
+      perPage: 1,
+    };
+    expect(await listReviewAndIssueComments(options)).toEqual({
+      issueComments: [{ user, body: "verified issue" }],
+      reviewComments: [{ user, body: "verified inline" }],
+    });
+    permission = "triage";
+    expect(await listReviewAndIssueComments(options)).toEqual({
+      issueComments: [],
+      reviewComments: [],
+    });
+    expect(checks).toEqual(["writer", "writer"]);
+    expect(calls.listIssue).toHaveLength(2);
+    expect(calls.listReview).toHaveLength(2);
+    expect(calls.listIssue[0][0]).toEqual({
+      owner: "owner",
+      repo: "repo",
+      issue_number: 42,
+      per_page: 1,
+    });
+    expect(calls.listReview[0][0]).toEqual({
+      owner: "owner",
+      repo: "repo",
+      pull_number: 42,
+      per_page: 1,
+    });
   });
 
   it("submits review with comments", async () => {
@@ -164,13 +234,32 @@ describe("github-pr-server helpers", () => {
       octokit: client,
     });
 
-    expect(calls.createReview[0][0]).toEqual({
+    expect(calls.createReview).toHaveLength(1);
+    const payload = calls.createReview[0][0];
+    expect(payload).toEqual({
       owner: "o",
       repo: "r",
       pull_number: 7,
       event: "COMMENT",
-      body: "Summary",
-      comments: [{ path: "file.ts", position: 3, body: "issue" }],
+      body: expect.stringContaining("**Droid found 1 issue** (1 P2)"),
+      comments: [
+        {
+          path: "file.ts",
+          position: 3,
+          body: expect.stringContaining('alt="P2"'),
+        },
+      ],
+    });
+    expect(decodeReviewMarker(payload.body)).toEqual({ head: "unknown" });
+    expect(payload.comments[0].body).toContain(
+      "https://img.shields.io/badge/P2-yellow",
+    );
+    expect(payload.comments[0].body).toContain("**issue**\n\nissue");
+    expect(decodeFindingMarker(payload.comments[0].body)).toEqual({
+      id: expect.stringMatching(/^f-[a-f0-9]{12}$/),
+      sev: "P2",
+      cat: "correctness",
+      title: "issue",
     });
     expect(reviewId).toBe(9001);
   });
@@ -193,15 +282,35 @@ describe("github-pr-server helpers", () => {
       octokit: client,
     });
 
-    expect(calls.createReview[0][0].comments).toEqual([
+    expect(calls.createReview).toHaveLength(1);
+    const payload = calls.createReview[0][0];
+    expect(payload.event).toBe("COMMENT");
+    expect(payload.body).toContain("**Droid found 1 issue** (1 P1)");
+    expect(payload.comments).toEqual([
       {
         path: "file.ts",
         position: 3,
-        body:
-          "[P1] [security] issue\n\n" +
-          "<!-- factory-pr-inline-comment: run-type=droid-security-review -->",
+        body: expect.stringContaining('alt="P1"'),
       },
     ]);
+    expect(payload.comments[0].body).toContain('alt="Security"');
+    expect(payload.comments[0].body).toContain(
+      "https://img.shields.io/badge/P1-orange",
+    );
+    expect(payload.comments[0].body).toContain(
+      "https://img.shields.io/badge/Security-blue",
+    );
+    expect(payload.comments[0].body).toContain("**issue**\n\nissue");
+    expect(payload.comments[0].body).toEndWith(
+      "<!-- factory-pr-inline-comment: run-type=droid-security-review -->",
+    );
+    expect(decodeFindingMarker(payload.comments[0].body)).toEqual({
+      id: expect.stringMatching(/^f-[a-f0-9]{12}$/),
+      sev: "P1",
+      cat: "security",
+      title: "issue",
+      security: true,
+    });
   });
 
   it("deletes issue and review comments", async () => {

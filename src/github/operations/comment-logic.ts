@@ -1,6 +1,13 @@
 import { GITHUB_SERVER_URL } from "../api/config";
 import type { ReviewPostOutcome } from "../../core/review/tracking/types";
 import {
+  details,
+  fenced,
+  friendlyReviewError,
+  type ReviewErrorCode,
+} from "../../core/review/render";
+import { redactCredentials } from "../../utils/redact-credentials";
+import {
   prepareDroidTrackingCommentBody,
   readPrCommentRunType,
   type PrCommentKind,
@@ -23,6 +30,7 @@ export type CommentUpdateInput = {
   branchName?: string;
   triggerUsername?: string;
   errorDetails?: string;
+  errorCode?: ReviewErrorCode;
   notice?: string;
   securityReviewRan?: boolean;
   review?: ReviewPostOutcome | null;
@@ -35,18 +43,29 @@ const MODEL_POLICY_ERROR_PATTERN =
 
 const INVALID_MODEL_ERROR_PATTERN = /Invalid model:/i;
 
+const MODEL_OVERRIDES_DOCS_URL =
+  "https://github.com/Factory-AI/droid-action#advanced-model-overrides";
+
+const MODEL_POLICY_FIX =
+  "Remove the `review_model` input (or `security_model` / `fill_model`) to " +
+  "use the recommended default, or set it to a " +
+  `[model tier alias](${MODEL_OVERRIDES_DOCS_URL}) approved by your ` +
+  "organization.";
+
 const MODEL_POLICY_HINT =
   "> [!TIP]\n" +
   "> The selected model is not allowed by your organization's model policy. " +
-  "Set the `review_model` input (or `security_model` / `fill_model`) to an " +
-  "[available model](https://docs.factory.ai/models) approved by your " +
-  "organization.";
+  MODEL_POLICY_FIX;
+
+const INVALID_MODEL_FIX =
+  "Remove the `review_model` input (or `security_model` / `fill_model`) to " +
+  "use the recommended default, or set it to a " +
+  `[model tier alias](${MODEL_OVERRIDES_DOCS_URL}).`;
 
 const INVALID_MODEL_HINT =
   "> [!TIP]\n" +
-  "> The selected model is not a recognized model id. Set the " +
-  "`review_model` input (or `security_model` / `fill_model`) to an " +
-  "[available model](https://docs.factory.ai/models).";
+  "> The selected model is not a recognized model id. " +
+  INVALID_MODEL_FIX;
 
 export const SECURITY_REVIEW_BADGE =
   "![Security Review](https://img.shields.io/badge/security%20review-ran-blue)";
@@ -108,8 +127,8 @@ export function updateCommentBody(input: CommentUpdateInput): string {
     prLink,
     actionFailed,
     branchName,
-    triggerUsername,
     errorDetails,
+    errorCode,
     notice,
     securityReviewRan,
     review,
@@ -131,7 +150,7 @@ export function updateCommentBody(input: CommentUpdateInput): string {
 
   // Strip any previous completion headers (success or error) to avoid duplication
   bodyContent = bodyContent.replace(
-    /^\*\*(?:Droid finished [^\n]*|Droid encountered an error[^\n]*)\*\*.*$/gim,
+    /^\*\*(?:Droid finished[^\n]*|Droid reviewed this PR[^\n]*|Droid encountered an error[^\n]*)\*\*.*$/gim,
     "",
   );
   bodyContent = bodyContent.trim();
@@ -171,12 +190,12 @@ export function updateCommentBody(input: CommentUpdateInput): string {
     }
     header += "**";
   } else {
-    // Get the username from triggerUsername or extract from content
-    const usernameMatch = bodyContent.match(/@([a-zA-Z0-9-]+)/);
-    const username =
-      triggerUsername || (usernameMatch ? usernameMatch[1] : "user");
-
-    header = `**Droid finished @${username}'s task`;
+    header =
+      review ||
+      input.prCommentRunType ||
+      readPrCommentRunType(originalBody, input.prCommentKind ?? "issue-comment")
+        ? "**Droid reviewed this PR"
+        : "**Droid finished";
     if (durationStr) {
       header += ` in ${durationStr}`;
     }
@@ -184,7 +203,7 @@ export function updateCommentBody(input: CommentUpdateInput): string {
   }
 
   // Add links section
-  let links = ` —— [View job](${jobUrl})`;
+  let links = ` · [View job](${jobUrl})`;
 
   // Add branch name with link
   if (branchName || branchLink) {
@@ -217,9 +236,9 @@ export function updateCommentBody(input: CommentUpdateInput): string {
     }
 
     if (finalBranchName && branchUrl) {
-      links += ` • [\`${finalBranchName}\`](${branchUrl})`;
+      links += ` · [\`${finalBranchName}\`](${branchUrl})`;
     } else if (finalBranchName) {
-      links += ` • \`${finalBranchName}\``;
+      links += ` · \`${finalBranchName}\``;
     }
   }
 
@@ -227,18 +246,38 @@ export function updateCommentBody(input: CommentUpdateInput): string {
   const prUrl =
     prLinkFromContent || (prLink ? prLink.match(/\(([^)]+)\)/)?.[1] : "");
   if (prUrl) {
-    links += ` • [Create PR ➔](${prUrl})`;
+    links += ` · [Create PR ➔](${prUrl})`;
   }
 
   // Build the new body with blank line between header and separator
   let newBody = `${header}${links}`;
 
   // Add error details if available
-  if (actionFailed && errorDetails) {
-    newBody += `\n\n\`\`\`\n${errorDetails}\n\`\`\``;
-    if (MODEL_POLICY_ERROR_PATTERN.test(errorDetails)) {
+  if (actionFailed && (errorDetails || errorCode)) {
+    const friendly = friendlyReviewError(
+      errorDetails ?? "",
+      "github",
+      errorCode,
+    );
+    newBody += `\n\n> [!WARNING]\n> ${friendly.message}\n>\n> ${friendly.retry}`;
+    if (errorDetails) {
+      newBody += `\n\n${details("Error details", fenced(redactCredentials(errorDetails)))}`;
+    }
+    if (errorCode === "model_policy_blocked") {
+      newBody += `\n\n> [!TIP]\n> ${MODEL_POLICY_FIX}`;
+    } else if (
+      !errorCode &&
+      errorDetails &&
+      MODEL_POLICY_ERROR_PATTERN.test(errorDetails)
+    ) {
       newBody += `\n\n${MODEL_POLICY_HINT}`;
-    } else if (INVALID_MODEL_ERROR_PATTERN.test(errorDetails)) {
+    } else if (errorCode === "invalid_model") {
+      newBody += `\n\n> [!TIP]\n> ${INVALID_MODEL_FIX}`;
+    } else if (
+      !errorCode &&
+      errorDetails &&
+      INVALID_MODEL_ERROR_PATTERN.test(errorDetails)
+    ) {
       newBody += `\n\n${INVALID_MODEL_HINT}`;
     }
   }
@@ -252,7 +291,7 @@ export function updateCommentBody(input: CommentUpdateInput): string {
 
   // Clean up the body content
   // Remove any existing View job run, branch links from the bottom
-  bodyContent = bodyContent.replace(/\n?\[View job run\]\([^\)]+\)/g, "");
+  bodyContent = bodyContent.replace(/\n?\[View job(?: run)?\]\([^\)]+\)/g, "");
   bodyContent = bodyContent.replace(/\n?\[View branch\]\([^\)]+\)/g, "");
 
   // Remove stale model-policy notices from previous runs
@@ -265,8 +304,17 @@ export function updateCommentBody(input: CommentUpdateInput): string {
   // Remove any existing duration info at the bottom
   bodyContent = bodyContent.replace(/\n*---\n*Duration: [0-9]+m? [0-9]+s/g, "");
 
-  if (securityReviewRan && !bodyContent.includes("security%20review-ran")) {
-    bodyContent = `${SECURITY_REVIEW_BADGE}\n\n${bodyContent}`.trim();
+  const securityRan =
+    securityReviewRan ||
+    input.prCommentRunType === "droid-security-review" ||
+    input.prCommentRunType === "droid-review-and-security";
+  bodyContent = bodyContent.replace(
+    /!\[Security Review\]\(https:\/\/img\.shields\.io\/badge\/security%20review-ran-blue\)\s*/g,
+    "",
+  );
+  if (securityRan) {
+    bodyContent =
+      `🔒 Security review: ${actionFailed ? "could not finish" : "no findings"}.\n\n${bodyContent}`.trim();
   }
 
   if (review) {
@@ -298,12 +346,12 @@ export function updateCommentBody(input: CommentUpdateInput): string {
     if (typeof review.skipped === "number" && review.skipped > 0) {
       counts.push(`${review.skipped} skipped`);
     }
-    if (counts.length > 0) reviewContent.push(counts.join(" • "));
+    if (counts.length > 0) reviewContent.push(counts.join(" · "));
 
     if (reviewContent.length > 0) {
       bodyContent = reviewContent.join("\n\n");
-      if (securityReviewRan && !bodyContent.includes("security%20review-ran")) {
-        bodyContent = `${SECURITY_REVIEW_BADGE}\n\n${bodyContent}`;
+      if (securityRan) {
+        bodyContent = `🔒 Security review: ${actionFailed ? "could not finish" : (review.posted ?? 0) + (review.fallbackPosted ?? 0) > 0 ? `${(review.posted ?? 0) + (review.fallbackPosted ?? 0)} finding${(review.posted ?? 0) + (review.fallbackPosted ?? 0) === 1 ? "" : "s"}` : "no findings"}.\n\n${bodyContent}`;
       }
     }
   }
@@ -315,10 +363,10 @@ export function updateCommentBody(input: CommentUpdateInput): string {
     !input.prCommentRunType &&
     !readPrCommentRunType(originalBody, input.prCommentKind ?? "issue-comment")
   ) {
-    return newBody.trim();
+    return redactCredentials(newBody.trim());
   }
   return prepareDroidTrackingCommentBody(
-    newBody.trim(),
+    redactCredentials(newBody.trim()),
     originalBody,
     input.prCommentRunType,
     input.prCommentKind,

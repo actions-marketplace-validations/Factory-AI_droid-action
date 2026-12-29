@@ -11,15 +11,19 @@
  * call) exits non-zero so the tracking note reports failure; a single
  * comment that will not anchor is recorded and the step still succeeds.
  *
- * Inputs (env): GITLAB_TOKEN, DROID_STATE_FILE, REVIEW_VALIDATED_PATH,
- * REVIEW_POST_RESULTS_PATH, CI_API_V4_URL.
+ * Inputs (env): GITLAB_TOKEN, CI_PROJECT_ID, CI_MERGE_REQUEST_IID,
+ * DROID_STATE_FILE, REVIEW_VALIDATED_PATH, REVIEW_POST_RESULTS_PATH,
+ * CI_API_V4_URL. The project and MR always come from the CI variables; the
+ * state file is writable by the review passes, so it can only confirm them.
  */
 
 import { createHash } from "crypto";
 import * as fs from "fs/promises";
 import * as path from "path";
 import { setupGitlabToken } from "../gitlab/token";
+import { factoryFixRunId, gitlabVariable } from "../gitlab/context";
 import { GitlabClient } from "../gitlab/api/client";
+import { resolvePostTarget } from "../gitlab/operations/post-target";
 import type { GitlabMrDiff, GitlabPosition } from "../gitlab/types";
 import {
   buildFileLineIndex,
@@ -39,6 +43,38 @@ import {
   validatedFilePath,
   type PrepareState,
 } from "./gitlab-prepare";
+import {
+  normalizeFinding,
+  SECURITY_SEVERITY_RANK,
+} from "../core/review/validated/finding";
+import {
+  renderInlineComment,
+  type RenderOptions,
+  type ReviewRenderInput,
+} from "../core/review/render";
+import type { ReviewFinding } from "../core/review/validated/types";
+import {
+  discussionFinding,
+  findingFromState,
+  loadReviewMemory,
+  recoveredDiscussionState,
+  resolveFixedDiscussions,
+  stateFinding,
+  warnCapability,
+} from "../gitlab/operations/review-ux";
+import {
+  changedFindingCandidates,
+  reconcileFindings,
+} from "../core/review/incremental";
+import { buildDiffContent } from "../gitlab/data/review-artifacts";
+import { enrichReviewSummary } from "../core/review/validated/metadata";
+import { isMissingFile } from "../gitlab/operations/review-ux";
+import { publishGitlabSecurityReport } from "../gitlab/operations/security-report";
+import { shouldIgnoreReviewPath } from "../core/review/config";
+import { loadGitlabReviewConfig } from "../gitlab/operations/review-config";
+import { decodeReviewState, encodeReviewState } from "../core/review/markers";
+import { fitInlineOutput } from "../core/review/render/budget";
+import { parseSecurityReport } from "../core/review/security-report";
 
 export type ReviewComment = ValidatedReviewComment;
 export {
@@ -48,7 +84,9 @@ export {
 };
 export type { FileLineIndex };
 
-export type PostResults = ReviewPostResults;
+export type PostResults = ReviewPostResults & {
+  renderInput?: ReviewRenderInput;
+};
 
 /** Written here, read by gitlab-update-comment-link. */
 export function postResultsFilePath(): string {
@@ -231,6 +269,9 @@ export async function postReview(options: {
   projectId: string | number;
   mrIid: number;
   comments: ReviewComment[];
+  renderOptions?: RenderOptions;
+  onPosted?: (finding: ReviewFinding) => void;
+  onOutsideDiff?: (finding: ReviewFinding) => void;
 }): Promise<PostReviewResult> {
   const { client, projectId, mrIid, comments } = options;
   const result: PostReviewResult = {
@@ -244,6 +285,13 @@ export async function postReview(options: {
   }
 
   const mr = await client.getMr(projectId, mrIid);
+  if (
+    process.env.DROID_REVIEW_HEAD_SHA &&
+    process.env.DROID_REVIEW_HEAD_SHA !== mr.diff_refs.head_sha
+  )
+    throw new Error(
+      "MR head changed after preparation; refusing to post a stale review",
+    );
   const diffRefs = mr.diff_refs ?? null;
   if (!diffRefs) {
     throw new Error(
@@ -268,6 +316,20 @@ export async function postReview(options: {
 
   for (let i = 0; i < comments.length; i++) {
     const comment = comments[i]!;
+    const finding = comment.finding ?? normalizeFinding({ ...comment });
+    const body = options.renderOptions
+      ? fitInlineOutput(
+          finding,
+          options.renderOptions,
+          (candidate, renderOptions) =>
+            `${renderInlineComment(candidate, renderOptions)}\n\n${encodeReviewState(
+              {
+                head: mr.diff_refs.head_sha,
+                findings: [stateFinding(candidate)],
+              },
+            )}`,
+        )
+      : comment.body;
     const line = anchorLine(comment);
     const where = `${comment.path}:${line ?? "?"}`;
     const label = `[${i + 1}/${comments.length}]`;
@@ -301,12 +363,19 @@ export async function postReview(options: {
     let posted = false;
     for (const position of attempts) {
       try {
-        await client.createDiscussionOnDiff(
+        const discussion = await client.createDiscussionOnDiff(
           projectId,
           mrIid,
-          comment.body,
+          body,
           position,
         );
+        options.onPosted?.({
+          ...finding,
+          threadId: discussion.id,
+          ...(discussion.notes?.[0]?.id && mr.web_url
+            ? { threadUrl: `${mr.web_url}#note_${discussion.notes[0].id}` }
+            : {}),
+        });
         posted = true;
         break;
       } catch (error) {
@@ -317,6 +386,12 @@ export async function postReview(options: {
     if (posted) {
       result.posted += 1;
       console.log(`  ${label} posted ${where}`);
+      continue;
+    }
+
+    if (options.onOutsideDiff) {
+      options.onOutsideDiff({ ...finding, outside_diff: true });
+      result.fallbackPosted += 1;
       continue;
     }
 
@@ -382,12 +457,16 @@ async function run(): Promise<void> {
     return;
   }
 
-  const mrIid = state.mrIid;
-  if (!mrIid) {
+  if (!state.mrIid) {
     throw new Error("gitlab-post-review: state is missing mrIid");
   }
+  const { projectId, mrIid } = resolvePostTarget(state);
 
-  const validatedPath = state.validatedPath ?? validatedFilePath();
+  // An explicit path wins: hosted after hands over its own copy of the file.
+  const validatedPath =
+    process.env.REVIEW_VALIDATED_PATH ||
+    state.validatedPath ||
+    validatedFilePath();
   let raw: string;
   try {
     raw = await fs.readFile(validatedPath, "utf8");
@@ -398,7 +477,19 @@ async function run(): Promise<void> {
     );
   }
 
-  const parsed = parseValidatedReview(raw);
+  const singlePass = process.env.DROID_SINGLE_PASS === "true";
+  const scan =
+    process.env.DROID_SECURITY_FULL === "true"
+      ? parseSecurityReport(raw, process.env.DROID_REVIEW_HEAD_SHA)
+      : undefined;
+  const parsed =
+    scan?.review ??
+    parseValidatedReview(
+      raw,
+      singlePass
+        ? { headSha: process.env.DROID_REVIEW_HEAD_SHA || state.headSha || "" }
+        : undefined,
+    );
 
   console.log(
     `Validated review: ${parsed.approvedCount} approved, ` +
@@ -413,17 +504,389 @@ async function run(): Promise<void> {
 
   const client = new GitlabClient(
     setupGitlabToken(),
-    process.env.CI_API_V4_URL ||
+    gitlabVariable("CI_API_V4_URL") ||
       process.env.GITLAB_API_URL ||
       "https://gitlab.com/api/v4",
   );
 
+  // Old installed templates can hand this entrypoint a pre-v2 state file.
+  // New templates pin v2 in the parent environment, not model-writable state.
+  if (!state.reviewConfig && process.env.REVIEW_UX_V2 !== "true") {
+    const result = await postReview({
+      client,
+      projectId,
+      mrIid,
+      comments: parsed.approved,
+    });
+    const results: PostResults = {
+      posted: result.posted,
+      fallbackPosted: result.fallbackPosted,
+      approved: parsed.approvedCount,
+      rejected: parsed.rejectedCount,
+      failed: result.failures.length,
+      skipped: parsed.skipped.length,
+      summaryBody: parsed.summaryBody,
+      failures: result.failures,
+    };
+    await fs.mkdir(path.dirname(postResultsFilePath()), { recursive: true });
+    await fs.writeFile(postResultsFilePath(), JSON.stringify(results, null, 2));
+    if (
+      parsed.approved.length > 0 &&
+      results.posted === 0 &&
+      results.fallbackPosted === 0
+    )
+      throw new Error(
+        `gitlab-post-review: all ${parsed.approved.length} approved comments failed to post. First error: ${results.failures[0]?.error ?? "unknown"}`,
+      );
+    return;
+  }
+
+  // Every addressing hint from the model-writable state is checked against
+  // current API data and a summary owned by this token's user.
+  const mr = await client.getMr(projectId, mrIid);
+  if (parsed.commitId && parsed.commitId !== mr.diff_refs.head_sha)
+    throw new Error(
+      "MR head changed after validation; refusing to post a stale review",
+    );
+  if (
+    process.env.DROID_REVIEW_HEAD_SHA &&
+    process.env.DROID_REVIEW_HEAD_SHA !== mr.diff_refs.head_sha
+  )
+    throw new Error(
+      "MR head changed after preparation; refusing to post a stale review",
+    );
+  const config = await loadGitlabReviewConfig(client, projectId, mr);
+  const memory = await loadReviewMemory(client, projectId, mrIid);
+  let previous = memory.state ?? { head: "", findings: [] };
+  // See the covered head in gitlab-prepare.ts.
+  const securityOnly = process.env.DROID_SECURITY_ONLY === "true";
+  const coveredHead = securityOnly
+    ? (previous.securityReviewedHead ?? "")
+    : previous.head;
+  const priorSecurityHead = previous.securityReviewedHead;
+  let resolved: ReviewFinding[] = [];
+  const fullChanges = await client.getMrChanges(projectId, mrIid);
+  let actualChanges = fullChanges;
+  let eligibleFixedIds = new Set<string>();
+  let discussions: Awaited<ReturnType<GitlabClient["listDiscussions"]>> = [];
+  try {
+    discussions = await client.listDiscussions(projectId, mrIid);
+  } catch (error) {
+    warnCapability("discussion state", error);
+    // A dropped closed record comes back only from its discussion.
+    if (previous.closedDropped)
+      throw new Error(
+        "gitlab-post-review: Droid could not list the MR discussions, and the review state no longer holds every closed finding. Nothing was posted; rerun the review.",
+      );
+  }
+  // Recover a completed inline post after an interrupted run even if its
+  // final summary/state write never happened. Only actual owned notes count.
+  for (const discussion of discussions) {
+    const owned = discussionFinding(discussion, memory.user.id);
+    if (!owned || previous.findings.some((f) => f.id === owned.marker.id))
+      continue;
+    const saved = decodeReviewState(owned.note.body);
+    const entry =
+      saved && saved.head === owned.marker.head
+        ? saved.findings.find((f) => f.id === owned.marker.id)
+        : undefined;
+    const position = owned.note.position;
+    const candidate =
+      parsed.findings.find((f) => f.id === owned.marker.id) ??
+      (entry
+        ? findingFromState(entry)
+        : normalizeFinding({
+            id: owned.marker.id,
+            severity: owned.marker.sev,
+            category: "recovered-unclassified",
+            security: owned.marker.cat === "security",
+            title: `Recovered finding ${owned.marker.id} (classification unavailable)`,
+            verification:
+              "The original classification could not be recovered. Revalidate this finding before clearing the review gate.",
+            body: owned.note.body,
+            path: position?.new_path || position?.old_path || "",
+            line: position?.new_line ?? position?.old_line ?? null,
+            old_path: position?.old_path,
+            side: position?.new_line ? "RIGHT" : "LEFT",
+          }));
+    previous.findings.push(
+      stateFinding({
+        ...candidate,
+        state: recoveredDiscussionState(discussion, owned.note, memory.user.id),
+        threadId: discussion.id,
+        threadUrl: `${mr.web_url}#note_${owned.note.id}`,
+      }),
+    );
+  }
+  if (coveredHead && coveredHead !== mr.diff_refs.head_sha) {
+    try {
+      const comparison = await client.compare(
+        projectId,
+        coveredHead,
+        mr.diff_refs.head_sha,
+      );
+      if (comparison.compare_timeout)
+        throw new Error("Incremental comparison timed out");
+      actualChanges = { changes: comparison.diffs, diff_refs: mr.diff_refs };
+      eligibleFixedIds = new Set(
+        changedFindingCandidates(
+          previous.findings
+            .filter((f) => f.state === "open")
+            .map(findingFromState),
+          buildDiffContent(actualChanges),
+        ).map((f) => f.id),
+      );
+    } catch (error) {
+      warnCapability(
+        "fixed-finding eligibility (auto-resolution skipped)",
+        error,
+      );
+    }
+  }
+  const reviewChanges =
+    state.fullReview || !config.review_incremental
+      ? fullChanges
+      : actualChanges;
+  const changedPaths = reviewChanges.changes.map(
+    (c) => c.new_path || c.old_path,
+  );
+  try {
+    const fixed = await resolveFixedDiscussions({
+      client,
+      projectId,
+      mr,
+      state: previous,
+      discussions,
+      userId: memory.user.id,
+      fixed: parsed.fixedFindings.filter((f) => eligibleFixedIds.has(f.id)),
+      changedPaths,
+      enabled: config.review_auto_resolve,
+    });
+    previous = fixed.state;
+    resolved = fixed.resolved;
+  } catch (error) {
+    warnCapability("discussion state", error);
+  }
+  const normalizedTitle = (value: string) =>
+    value
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, " ")
+      .trim();
+  const dropped = [...parsed.dropped];
+  const findings = parsed.findings
+    .filter((finding, index) => {
+      const reason = shouldIgnoreReviewPath(finding.path, config)
+        ? "Ignored path (generated, lock file, or configured exclusion)"
+        : securityOnly && !finding.security
+          ? "Not a security finding in a security-only review"
+          : Number(finding.severity.slice(1)) >
+              Number(config.review_severity_threshold.slice(1))
+            ? `Below report priority threshold ${config.review_severity_threshold}`
+            : finding.security &&
+                finding.securitySeverity &&
+                SECURITY_SEVERITY_RANK[finding.securitySeverity] >
+                  SECURITY_SEVERITY_RANK[config.security_severity_threshold]
+              ? `Below security threshold ${config.security_severity_threshold}`
+              : null;
+      if (reason)
+        dropped.push({
+          index,
+          path: finding.path,
+          title: finding.title,
+          reason,
+        });
+      return !reason;
+    })
+    .map((finding) => {
+      const known = previous.findings.find(
+        (f) =>
+          f.id === finding.id ||
+          (f.path === finding.path &&
+            f.title &&
+            normalizedTitle(f.title) === normalizedTitle(finding.title)),
+      );
+      return known ? { ...finding, id: known.id } : finding;
+    });
+  const reconciled = reconcileFindings({
+    previous: previous.findings.map(findingFromState),
+    current: findings,
+    head: mr.diff_refs.head_sha,
+    incremental:
+      Boolean(coveredHead) && config.review_incremental && !state.fullReview,
+    changedPaths: new Set(changedPaths),
+  });
+  const fresh = new Set(reconciled.newFindings.map((f) => f.id));
+  const postedFindings: ReviewFinding[] = [];
+  const outside = reconciled.newFindings.filter((f) => f.outside_diff);
+  const renderOptions: RenderOptions = {
+    platform: "gitlab",
+    head: mr.diff_refs.head_sha,
+    base: mr.diff_refs.base_sha,
+    repositoryUrl: mr.web_url.split("/-/merge_requests/")[0],
+    badges: config.review_badges,
+    includeAgentPrompts: config.include_agent_prompts,
+    includeCategories: config.review_category_chips,
+  };
+  if (
+    memory.note &&
+    config.review_summary !== "off" &&
+    process.env.DROID_SECURITY_FULL !== "true"
+  )
+    renderOptions.factoryFix = {
+      reviewUrl:
+        config.review_summary === "description"
+          ? mr.web_url
+          : `${mr.web_url}#note_${memory.note.id}`,
+      head: mr.diff_refs.head_sha,
+      runId: factoryFixRunId(),
+    };
+  const commentsToPost = parsed.approved.filter((comment) => {
+    const candidate = comment.finding ?? normalizeFinding({ ...comment });
+    return fresh.has(candidate.id) && !candidate.outside_diff;
+  });
+
   const result = await postReview({
     client,
-    projectId: state.projectId,
+    projectId,
     mrIid,
-    comments: parsed.approved,
+    comments: commentsToPost,
+    renderOptions,
+    onPosted: (finding) =>
+      postedFindings.push({ ...finding, state: "open", isNew: true }),
+    onOutsideDiff: (finding) =>
+      outside.push({ ...finding, state: "open", isNew: true }),
   });
+
+  const all = [
+    ...reconciled.findings.filter((f) => !fresh.has(f.id)),
+    ...postedFindings,
+    ...outside,
+  ];
+  const open = all.filter((f) => f.state === "open" || !f.state);
+  const blocked = open.some(
+    (f) =>
+      (f.category === "recovered-unclassified" &&
+        (config.security_block_on_critical || config.security_block_on_high)) ||
+      (config.fail_on_severity &&
+        Number(f.severity.slice(1)) <=
+          Number(config.fail_on_severity.slice(1))) ||
+      (f.security &&
+        ((config.security_block_on_critical &&
+          f.securitySeverity === "critical") ||
+          (config.security_block_on_high &&
+            ["critical", "high"].includes(f.securitySeverity ?? "")))),
+  );
+  const reviewState = {
+    ...previous,
+    ...(securityOnly
+      ? {}
+      : {
+          head: mr.diff_refs.head_sha,
+          base: mr.diff_refs.base_sha,
+          diffHash: state.reviewState?.diffHash,
+        }),
+    // An increment covers security only from a head security already covered.
+    // The diff prepare gave the model decides, not this step's own comparison,
+    // which can fall back to the full MR diff.
+    ...(securityOnly ||
+    (state.securityReviewEnabled &&
+      (!state.reviewBase || state.reviewBase === priorSecurityHead))
+      ? {
+          securityReviewedHead: mr.diff_refs.head_sha,
+          securityDiffHash: state.reviewState?.diffHash,
+        }
+      : {}),
+    depth: config.review_depth,
+    reviewed: [
+      ...new Set([...(previous.reviewed ?? []), mr.diff_refs.head_sha]),
+    ],
+    findings: all.map(stateFinding),
+    autoRunCount:
+      (previous.autoRunCount ?? 0) + (state.automatic === false ? 0 : 1),
+  };
+  let codeowners: string | undefined;
+  if (config.review_suggest_reviewers) {
+    const base = await client.getBranch(projectId, mr.target_branch);
+    for (const location of [
+      ".gitlab/CODEOWNERS",
+      "CODEOWNERS",
+      "docs/CODEOWNERS",
+    ]) {
+      try {
+        codeowners = await client.getRepositoryFile(
+          projectId,
+          location,
+          base.commit.id,
+        );
+        break;
+      } catch (error) {
+        if (!isMissingFile(error)) {
+          warnCapability("CODEOWNERS suggestions", error);
+          break;
+        }
+      }
+    }
+  }
+  const summary = enrichReviewSummary(parsed.summary, {
+    changedPaths,
+    title: mr.title,
+    description: mr.description ?? "",
+    codeowners,
+    suggestReviewers: config.review_suggest_reviewers,
+    includeEffort: config.review_effort,
+    preMergeChecks: config.review_pre_merge_checks,
+    ignoredPaths: state.filesSkipped,
+    security: {
+      enabled: securityOnly || config.automatic_security_review,
+      threshold: config.security_severity_threshold,
+      blockOnCritical: config.security_block_on_critical,
+      blockOnHigh: config.security_block_on_high,
+    },
+  });
+  const renderInput: ReviewRenderInput = {
+    ...renderOptions,
+    state: open.length ? "findings" : "clean",
+    findings: all,
+    resolved,
+    blocked,
+    summary,
+    depth: config.review_depth,
+    model: state.resolvedModel ?? undefined,
+    reasoning: state.resolvedReasoningEffort ?? undefined,
+    base: mr.diff_refs.base_sha,
+    jobUrl: state.jobUrl ?? undefined,
+    reviewState,
+    candidatesConsidered: parsed.approvedCount + parsed.rejectedCount,
+    postedCount: result.posted + outside.length,
+    dropped,
+    skippedCount: parsed.skipped.length,
+    showDroppedFindings: config.show_dropped_findings,
+    diagram: config.review_diagram,
+    sections: config.review_summary_sections,
+    unchangedSuggestions: reconciled.unchangedSuggestions,
+  };
+  if (process.env.DROID_SECURITY_FULL === "true") {
+    const noteId = Number(process.env.DROID_TRIGGER_NOTE_ID);
+    if (!Number.isSafeInteger(noteId) || noteId <= 0)
+      throw new Error(
+        "Security report is missing its authenticated trigger note",
+      );
+    const reportUrl = await publishGitlabSecurityReport(
+      client,
+      projectId,
+      mr,
+      noteId,
+      {
+        ...renderInput,
+        findings: scan?.review.findings ?? findings,
+        securityReport: scan?.provenance,
+      },
+    );
+    renderInput.summary = {
+      ...summary,
+      body: `${summary.body ?? ""} Full security report: ${reportUrl}`.trim(),
+    };
+  }
 
   const results: PostResults = {
     posted: result.posted,
@@ -434,6 +897,7 @@ async function run(): Promise<void> {
     skipped: parsed.skipped.length,
     summaryBody: parsed.summaryBody,
     failures: result.failures,
+    renderInput,
   };
 
   const resultsPath = postResultsFilePath();
@@ -449,7 +913,7 @@ async function run(): Promise<void> {
   // all reaching the MR points at a systemic problem (revoked token scope,
   // API unreachable) rather than bad line numbers. Surface it.
   if (
-    parsed.approved.length > 0 &&
+    commentsToPost.length > 0 &&
     results.posted === 0 &&
     results.fallbackPosted === 0
   ) {

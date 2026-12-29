@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as core from "@actions/core";
+import * as fsPromises from "fs/promises";
 import * as promptModule from "../../../src/create-prompt";
 import * as prFetcher from "../../../src/github/data/pr-fetcher";
 import { prepareReviewValidatorMode } from "../../../src/tag/commands/review-validator";
@@ -10,10 +11,14 @@ describe("prepareReviewValidatorMode", () => {
   const savedArgs = process.env.DROID_ARGS;
   const savedFactoryKey = process.env.FACTORY_API_KEY;
   const savedRunnerTemp = process.env.RUNNER_TEMP;
+  const savedSecurityReviewEnabled = process.env.SECURITY_REVIEW_ENABLED;
 
   beforeEach(() => {
     process.env.RUNNER_TEMP = "/tmp/test-runner";
     delete process.env.FACTORY_API_KEY;
+    // The prepare step exports this through GITHUB_ENV when the dual review
+    // spawns a security-reviewer; the validator's tag must agree with it.
+    process.env.SECURITY_REVIEW_ENABLED = "true";
   });
 
   afterEach(() => {
@@ -23,6 +28,9 @@ describe("prepareReviewValidatorMode", () => {
     else process.env.FACTORY_API_KEY = savedFactoryKey;
     if (savedRunnerTemp === undefined) delete process.env.RUNNER_TEMP;
     else process.env.RUNNER_TEMP = savedRunnerTemp;
+    if (savedSecurityReviewEnabled === undefined)
+      delete process.env.SECURITY_REVIEW_ENABLED;
+    else process.env.SECURITY_REVIEW_ENABLED = savedSecurityReviewEnabled;
   });
 
   it("exposes only file-writing tools and strips custom tool flags", async () => {
@@ -33,6 +41,7 @@ describe("prepareReviewValidatorMode", () => {
       baseRefName: "main",
       headRefName: "feature",
       headRefOid: "abc123",
+      isFork: false,
       title: "PR",
       body: "",
     });
@@ -66,6 +75,7 @@ describe("prepareReviewValidatorMode", () => {
         platform: "github",
         repo: "test-owner/test-repo",
         pr: "24",
+        securityReview: "true",
         runId: "1234567890",
       }),
     });
@@ -76,5 +86,58 @@ describe("prepareReviewValidatorMode", () => {
     promptSpy.mockRestore();
     setOutputSpy.mockRestore();
     exportSpy.mockRestore();
+  });
+
+  it("hands the validator the guidelines Pass 1 stored, without refetching", async () => {
+    const fetchSpy = spyOn(prFetcher, "fetchPRBranchData").mockResolvedValue({
+      baseRefName: "main",
+      headRefName: "feature",
+      headRefOid: "abc123",
+      isFork: false,
+      title: "PR",
+      body: "",
+    });
+    const promptSpy = spyOn(promptModule, "createPrompt").mockResolvedValue();
+    const setOutputSpy = spyOn(core, "setOutput").mockImplementation(() => {});
+    const exportSpy = spyOn(core, "exportVariable").mockImplementation(
+      () => {},
+    );
+    const readFileSpy = spyOn(fsPromises, "readFile").mockResolvedValue(
+      "# Rules\n- Be terse.",
+    );
+    const getContent = spyOn(
+      { getContent: async () => ({}) },
+      "getContent",
+    ).mockResolvedValue({ data: { content: "" } });
+
+    await prepareReviewValidatorMode({
+      context: createMockContext({ isPR: true, entityNumber: 24 }),
+      octokit: { rest: { repos: { getContent } } } as any,
+      githubToken: "token",
+      trackingCommentId: 555,
+    });
+
+    // Pass 2 must judge candidates under the same text Pass 1 saw, so it
+    // reads the stored copy rather than the (mutable) base branch again.
+    expect(getContent).not.toHaveBeenCalled();
+    expect(readFileSpy).toHaveBeenCalledWith(
+      "/tmp/test-runner/droid-prompts/review_guidelines.md",
+      "utf8",
+    );
+    expect(promptSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        reviewGuidelines: {
+          source: ".factory/skills/review-guidelines/SKILL.md@main",
+          body: "# Rules\n- Be terse.",
+          path: "/tmp/test-runner/droid-prompts/review_guidelines.md",
+        },
+      }),
+    );
+
+    fetchSpy.mockRestore();
+    promptSpy.mockRestore();
+    setOutputSpy.mockRestore();
+    exportSpy.mockRestore();
+    readFileSpy.mockRestore();
   });
 });

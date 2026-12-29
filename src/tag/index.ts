@@ -4,7 +4,13 @@ import { checkHumanActor } from "../github/validation/actor";
 import { createInitialComment } from "../github/operations/comments/create-initial";
 import { isEntityContext, type ParsedGitHubContext } from "../github/context";
 import { extractCommandFromContext } from "../github/utils/command-parser";
+import { isRequestedManualReview } from "../github/utils/review-intent";
 import { prepareFillMode } from "./commands/fill";
+import {
+  createCommentTrust,
+  iterateCommentPages,
+  trustedReviewFocus,
+} from "../github/data/comment-trust";
 import { prepareReviewMode } from "./commands/review";
 import { prepareSecurityReviewMode } from "./commands/security-review";
 import { prepareSecurityScanMode } from "./commands/security-scan";
@@ -14,9 +20,17 @@ import type { Octokits } from "../github/api/client";
 import { isAutomationContext } from "../github/context";
 import { prepareStewardMode } from "../steward";
 import { DroidRunType, resolveTagRunType, setDroidRunType } from "../run-type";
-
-const DROID_APP_BOT_ID = 209825114;
-const SECURITY_REVIEW_MARKER = "## Security Review Summary";
+import {
+  DROID_APP_BOT_ID,
+  isOwnBotAuthor,
+  viewerLogin,
+} from "../github/bot-identity";
+import {
+  prepareConversationCommand,
+  prepareCommandResult,
+} from "./commands/conversation";
+import { decodeReviewState, hasSummaryMarker } from "../core/review/markers";
+import { fetchPRBranchData } from "../github/data/pr-fetcher";
 
 export function shouldTriggerTag(context: GitHubContext): boolean {
   if (isAutomationContext(context)) {
@@ -48,22 +62,36 @@ async function hasExistingSecurityReview(
   const { owner, repo } = context.repository;
 
   try {
-    const comments = await octokit.rest.issues.listComments({
-      owner,
-      repo,
-      issue_number: context.entityNumber,
-      per_page: 100,
+    const pr = await fetchPRBranchData({
+      octokits: octokit,
+      repository: context.repository,
+      prNumber: context.entityNumber,
     });
-
-    const hasSecurityReview = comments.data.some((comment) => {
-      const isOurBot =
-        comment.user?.id === DROID_APP_BOT_ID ||
-        (comment.user?.type === "Bot" &&
-          comment.user?.login.toLowerCase().includes("droid"));
-      return isOurBot && comment.body?.includes(SECURITY_REVIEW_MARKER);
-    });
-
-    return hasSecurityReview;
+    const viewer = await viewerLogin(octokit);
+    for await (const comments of iterateCommentPages((pagination) =>
+      octokit.rest.issues.listComments({
+        owner,
+        repo,
+        issue_number: context.entityNumber,
+        ...pagination,
+      }),
+    )) {
+      const hasSecurityReview = comments.some((comment) => {
+        const isOurBot =
+          isOwnBotAuthor(comment.user, viewer) &&
+          (comment.user?.id === DROID_APP_BOT_ID ||
+            comment.user?.type === "Bot");
+        const body = comment.body ?? "";
+        if (!isOurBot || !hasSummaryMarker(body)) return false;
+        const state = decodeReviewState(body);
+        return (
+          state?.head === pr.headRefOid &&
+          state.securityReviewedHead === pr.headRefOid
+        );
+      });
+      if (hasSecurityReview) return true;
+    }
+    return false;
   } catch (error) {
     console.warn("Failed to check for existing security review:", error);
     return false;
@@ -102,7 +130,56 @@ export async function prepareTagExecution({
     );
   }
 
-  const commandContext = extractCommandFromContext(context);
+  let commandContext = extractCommandFromContext(context);
+  const commentTrust = createCommentTrust(
+    octokit.rest,
+    context.repository.owner,
+    context.repository.repo,
+  );
+  if (commandContext?.focus) {
+    const focus = await trustedReviewFocus(
+      context,
+      commandContext,
+      commentTrust,
+    );
+    commandContext = { ...commandContext, focus };
+  }
+  const requestedMode =
+    commandContext?.command === "security" ||
+    commandContext?.command === "security-full"
+      ? "security"
+      : "code";
+  // Only the event decides which command runs. A run plan's manual review
+  // must not promote a pull request description's command on every push.
+  const manualReview = isRequestedManualReview(context, requestedMode);
+  if (
+    !manualReview &&
+    commandContext?.location === "body" &&
+    (context.inputs.automaticReview || context.inputs.automaticSecurityReview)
+  ) {
+    commandContext = null;
+  }
+  if (commandContext && manualReview) {
+    context = {
+      ...context,
+      inputs: {
+        ...context.inputs,
+        automaticReview: false,
+        automaticSecurityReview: false,
+      },
+    };
+  }
+  if (
+    context.inputs.factoryAutomation &&
+    (commandContext?.command === "fill" ||
+      commandContext?.command === "security-full")
+  ) {
+    return prepareCommandResult({
+      context,
+      octokit,
+      command: commandContext.command,
+    });
+  }
   const runType = resolveTagRunType({
     automaticReview: context.inputs.automaticReview,
     automaticSecurityReview: context.inputs.automaticSecurityReview,
@@ -110,6 +187,25 @@ export async function prepareTagExecution({
   });
   if (runType) {
     setDroidRunType(runType);
+  }
+  if (
+    commandContext &&
+    [
+      "help",
+      "unknown",
+      "question",
+      "fix",
+      "resolve",
+      "pause",
+      "resume",
+      "autoapprove",
+    ].includes(commandContext.command)
+  ) {
+    return prepareConversationCommand({
+      context,
+      octokit,
+      command: commandContext,
+    });
   }
 
   let runAutomaticSecurityReview = context.inputs.automaticSecurityReview;
@@ -124,15 +220,13 @@ export async function prepareTagExecution({
       if (!context.inputs.automaticReview) {
         core.setOutput("run_code_review", "false");
         core.setOutput("run_security_review", "false");
-        return {
-          skipped: true,
-          reason: "security_review_exists",
-          branchInfo: {
-            baseBranch: "",
-            currentBranch: "",
-          },
-          mcpTools: "",
-        };
+        return prepareSecurityReviewMode({
+          context,
+          octokit,
+          githubToken,
+          runType,
+          skipReason: "Security review already exists on this PR.",
+        });
       }
     }
   }
@@ -152,13 +246,15 @@ export async function prepareTagExecution({
       ? "security"
       : "default";
 
-  const commentData = await createInitialComment(
-    octokit.rest,
-    context,
-    commentType,
-    runType,
-  );
-  const commentId = commentData.id;
+  const isReviewRun =
+    runType === null ||
+    runType === DroidRunType.Review ||
+    runType === DroidRunType.Default ||
+    runType === DroidRunType.SecurityReview;
+  const commentData = isReviewRun
+    ? undefined
+    : await createInitialComment(octokit.rest, context, commentType, runType);
+  const commentId = commentData?.id;
 
   // Handle when both automatic review flags are set
   if (
@@ -168,7 +264,6 @@ export async function prepareTagExecution({
     if (runAutomaticSecurityReview) {
       // Signal to the code review prompt to spawn a security-reviewer subagent
       core.exportVariable("SECURITY_REVIEW_ENABLED", "true");
-      core.setOutput("install_security_skills", "true");
     }
 
     core.setOutput("run_code_review", "true");
@@ -184,6 +279,9 @@ export async function prepareTagExecution({
       githubToken,
       trackingCommentId: commentId,
       runType,
+      fullReview: commandContext?.fullReview,
+      focus: commandContext?.focus,
+      commentTrust,
     });
   }
 
@@ -196,6 +294,9 @@ export async function prepareTagExecution({
       githubToken,
       trackingCommentId: commentId,
       runType,
+      fullReview: commandContext?.fullReview,
+      focus: commandContext?.focus,
+      commentTrust,
     });
   }
 
@@ -259,6 +360,9 @@ export async function prepareTagExecution({
       githubToken,
       trackingCommentId: commentId,
       runType,
+      fullReview: commandContext?.fullReview,
+      focus: commandContext?.focus,
+      commentTrust,
     });
   }
 

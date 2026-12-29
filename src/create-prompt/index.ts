@@ -15,12 +15,15 @@ import {
   isPullRequestReviewCommentEvent,
 } from "../github/context";
 import type { ParsedGitHubContext } from "../github/context";
+import { exportRuntimeVariable } from "../utils/runtime-env";
 import type {
   CommonFields,
   PreparedContext,
   EventData,
+  PrBranchPromptData,
   ReviewArtifacts,
 } from "./types";
+import type { RepoReviewGuidelines } from "../core/review/prompts/types";
 
 export type { CommonFields, PreparedContext, ReviewArtifacts } from "./types";
 
@@ -75,7 +78,7 @@ export function prepareContext(
   droidCommentId?: string,
   baseBranch?: string,
   droidBranch?: string,
-  prBranchData?: { headRefName: string; headRefOid: string },
+  prBranchData?: PrBranchPromptData,
   reviewArtifacts?: ReviewArtifacts,
 ): PreparedContext {
   const repository = context.repository.full_name;
@@ -297,14 +300,19 @@ export type PromptCreationOptions = {
   commentId?: number;
   baseBranch?: string;
   droidBranch?: string;
-  prBranchData?: { headRefName: string; headRefOid: string };
+  prBranchData?: PrBranchPromptData;
   generatePrompt: PromptGenerator;
   allowedTools?: string[];
   disallowedTools?: string[];
   includeActionsTools?: boolean;
   reviewArtifacts?: ReviewArtifacts;
+  reviewGuidelines?: RepoReviewGuidelines;
   outputFilePath?: string;
   includeSuggestions?: boolean;
+  additionalPrompts?: Array<{
+    fileName: string;
+    generatePrompt: PromptGenerator;
+  }>;
 };
 
 export async function createPrompt({
@@ -318,8 +326,10 @@ export async function createPrompt({
   disallowedTools = [],
   includeActionsTools = false,
   reviewArtifacts,
+  reviewGuidelines,
   outputFilePath,
   includeSuggestions,
+  additionalPrompts = [],
 }: PromptCreationOptions) {
   try {
     const droidCommentId = commentId?.toString();
@@ -340,6 +350,10 @@ export async function createPrompt({
       preparedContext.includeSuggestions = includeSuggestions;
     }
 
+    if (reviewGuidelines) {
+      preparedContext.reviewGuidelines = reviewGuidelines;
+    }
+
     await mkdir(`${process.env.RUNNER_TEMP || "/tmp"}/droid-prompts`, {
       recursive: true,
     });
@@ -350,10 +364,15 @@ export async function createPrompt({
     console.log(promptContent);
     console.log("=======================");
 
-    await writeFile(
-      `${process.env.RUNNER_TEMP || "/tmp"}/droid-prompts/droid-prompt.txt`,
-      promptContent,
-    );
+    const promptsDir = `${process.env.RUNNER_TEMP || "/tmp"}/droid-prompts`;
+    await writeFile(`${promptsDir}/droid-prompt.txt`, promptContent);
+
+    for (const extra of additionalPrompts) {
+      await writeFile(
+        `${promptsDir}/${extra.fileName}`,
+        extra.generatePrompt(preparedContext),
+      );
+    }
 
     const allowedToolsString = buildAllowedToolsString(
       allowedTools,
@@ -364,8 +383,8 @@ export async function createPrompt({
       allowedTools,
     );
 
-    core.exportVariable("ALLOWED_TOOLS", allowedToolsString);
-    core.exportVariable("DISALLOWED_TOOLS", disallowedToolsString);
+    exportRuntimeVariable("ALLOWED_TOOLS", allowedToolsString);
+    exportRuntimeVariable("DISALLOWED_TOOLS", disallowedToolsString);
   } catch (error) {
     core.setFailed(`Create prompt failed with error: ${error}`);
     process.exit(1);

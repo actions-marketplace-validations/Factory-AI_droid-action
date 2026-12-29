@@ -8,12 +8,35 @@
 import type { GitHubContext } from "../context";
 import {
   parseDroidCommand,
+  parseDroidMentions,
   type DroidCommand,
   type ParsedCommand,
 } from "../../core/review/triggers/parse-command";
 
 export type { DroidCommand, ParsedCommand };
-export { parseDroidCommand };
+export { parseDroidCommand, parseDroidMentions };
+
+/** The PR or issue description the event carries. */
+export function descriptionOf(context: GitHubContext): string | null {
+  if (!context.payload) return null;
+  if (context.eventName === "pull_request" && "pull_request" in context.payload)
+    return context.payload.pull_request.body ?? null;
+  if (context.eventName === "issues" && "issue" in context.payload)
+    return context.payload.issue.body ?? null;
+  return null;
+}
+
+/**
+ * PR prose is reviewed data, not authorization to mutate branches or state,
+ * or to request a manual autoapprove run.
+ */
+export function asBodyCommand(command: ParsedCommand): ParsedCommand {
+  return ["fix", "resolve", "pause", "resume", "autoapprove"].includes(
+    command.command,
+  )
+    ? { ...command, command: "unknown", location: "body" }
+    : { ...command, location: "body" };
+}
 
 /**
  * Extracts a droid command from the GitHub context
@@ -27,28 +50,13 @@ export function extractCommandFromContext(
     return null;
   }
 
-  if (
-    context.eventName === "pull_request" &&
-    "pull_request" in context.payload
-  ) {
-    const body = context.payload.pull_request.body;
-    if (body) {
-      const command = parseDroidCommand(body);
-      if (command) {
-        return { ...command, location: "body" };
-      }
-    }
-  }
-
-  if (context.eventName === "issues" && "issue" in context.payload) {
-    const body = context.payload.issue.body;
-    if (body) {
-      const command = parseDroidCommand(body);
-      if (command) {
-        return { ...command, location: "body" };
-      }
-    }
-  }
+  const description = descriptionOf(context);
+  // A description cannot request an autoapprove run, so its
+  // `@droid autoapprove` must not hide a command the description does carry.
+  const bodyCommand = description
+    ? parseDroidCommand(description, { prose: ["autoapprove"] })
+    : null;
+  if (bodyCommand) return asBodyCommand(bodyCommand);
 
   if (context.eventName === "issue_comment" && "comment" in context.payload) {
     const comment = context.payload.comment;
@@ -74,6 +82,12 @@ export function extractCommandFromContext(
       if (command) {
         return {
           ...command,
+          ...(command.command === "unknown" &&
+          /(?:\?|^(?:why|what|when|where|who|how|is|are|can|could|would|does|do|explain|tell|please explain)\b)/i.test(
+            command.text ?? "",
+          )
+            ? { command: "question" as const }
+            : {}),
           location: "comment",
           timestamp: comment.created_at,
         };

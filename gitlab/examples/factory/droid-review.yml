@@ -9,9 +9,11 @@
 #
 #   * FACTORY_API_KEY — masked variable. Get one at
 #     https://app.factory.ai/settings/api-keys
-#   * GITLAB_TOKEN    — masked variable. A personal access token with
-#     `api` scope, owned by whichever GitLab account should post review
-#     comments. The token owner IS the poster.
+#   * GITLAB_TOKEN    — masked variable. An access token with `api` scope,
+#     owned by whichever GitLab account should post review comments. The
+#     token owner IS the poster. Prefer a project access token with the
+#     Reporter role and a short expiry: see "Credential scope" in
+#     docs/gitlab-setup.md.
 
 include:
   - project: "factory-components/droid-action"
@@ -21,7 +23,7 @@ include:
       automatic_review: "true" # run on every MR event; "false" disables
       review_depth: "deep" # "deep" (thorough) or "shallow" (fast)
       include_suggestions: "true" # post code-suggestion blocks for high-confidence fixes
-      automatic_security_review: "false" # enable to flag vulns alongside the regular review
+      automatic_security_review: "true" # flag vulns alongside the regular review; "false" opts out
       security_block_on_critical: "true" # block merge on CRITICAL findings (when security review is on)
       security_block_on_high: "false" # block merge on HIGH findings
       # org_guidelines_source: "my-group/review-guidelines" # org-wide guidelines: file path, raw URL, clone URL, or project path

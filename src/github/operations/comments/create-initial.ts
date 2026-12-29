@@ -10,6 +10,8 @@ import {
   createJobRunLink,
   createCommentBody,
   prepareDroidTrackingCommentBody,
+  appendPrCommentMarker,
+  COMBINED_REVIEW_COMMENT_RUN_TYPE,
   readPrCommentRunType,
   type CommentType,
   type PrCommentKind,
@@ -22,8 +24,15 @@ import {
 import type { Octokit } from "@octokit/rest";
 import { getPrValidationRunType, type DroidRunType } from "../../../run-type";
 import * as core from "@actions/core";
-
-const DROID_APP_BOT_ID = 209825114;
+import { isOwnBotAuthor, viewerLogin } from "../../bot-identity";
+import {
+  decodeReviewState,
+  hasSummaryMarker,
+  summaryMarker,
+  summaryMarkerIn,
+} from "../../../core/review/markers";
+import { renderReviewSummary } from "../../../core/review/render";
+import { reviewCheckNameFromEnvironment } from "../../../core/review/config";
 
 export async function createInitialComment(
   octokit: Octokit,
@@ -38,36 +47,77 @@ export async function createInitialComment(
   const createInitialBody = (kind: PrCommentKind) =>
     createCommentBody(jobRunLink, "", commentType, prValidationRunType, kind);
   let issueCommentBody = createInitialBody("issue-comment");
+  const reviewTracking = context.isPR && !!prValidationRunType;
+  if (reviewTracking && !isPullRequestReviewCommentEvent(context)) {
+    issueCommentBody = appendPrCommentMarker(
+      renderReviewSummary({
+        state: "in_progress",
+        jobUrl: jobRunLink.match(/\((.*)\)/)?.[1],
+        depth: process.env.REVIEW_DEPTH || "deep",
+      }),
+      "issue-comment",
+      commentType === "review_and_security"
+        ? COMBINED_REVIEW_COMMENT_RUN_TYPE
+        : prValidationRunType!,
+    );
+  }
 
   try {
     let response;
     let createdCommentKind: PrCommentKind = "issue-comment";
 
     if (
-      context.inputs.useStickyComment &&
+      (context.inputs.useStickyComment || reviewTracking) &&
       context.isPR &&
-      isPullRequestEvent(context)
+      (isPullRequestEvent(context) ||
+        (reviewTracking && !isPullRequestReviewCommentEvent(context)))
     ) {
-      const comments = await octokit.rest.issues.listComments({
-        owner,
-        repo,
-        issue_number: context.entityNumber,
-      });
-      const existingComment = comments.data.find((comment) => {
-        const idMatch = comment.user?.id === DROID_APP_BOT_ID;
-        const botNameMatch =
-          comment.user?.type === "Bot" &&
-          comment.user?.login.toLowerCase().includes("droid");
-        const bodyMatch = comment.body === issueCommentBody;
-
-        return idMatch || botNameMatch || bodyMatch;
-      });
+      const checkName = reviewCheckNameFromEnvironment();
+      const viewer = process.env.DROID_BOT_LOGIN
+        ? undefined
+        : await viewerLogin(octokit);
+      let existingComment;
+      for (let page = 1; !existingComment; page++) {
+        const comments = await octokit.rest.issues.listComments({
+          owner,
+          repo,
+          issue_number: context.entityNumber,
+          per_page: 100,
+          page,
+        });
+        existingComment = comments.data.find((comment) => {
+          const body = comment.body || "";
+          // Another check's summary is never adopted, and a named check
+          // adopts only its own summary, not an older unmarked comment.
+          const markerMatch =
+            hasSummaryMarker(body, checkName) ||
+            (!checkName &&
+              !summaryMarkerIn(body) &&
+              !!readPrCommentRunType(body, "issue-comment"));
+          return isOwnBotAuthor(comment.user, viewer) && markerMatch;
+        });
+        if (comments.data.length < 100) break;
+      }
       if (existingComment) {
+        if (reviewTracking)
+          issueCommentBody = renderReviewSummary({
+            state: "in_progress",
+            jobUrl: jobRunLink.match(/\((.*)\)/)?.[1],
+            previousBody: existingComment.body || "",
+            previousHead: decodeReviewState(existingComment.body || "")?.head,
+            reviewState:
+              decodeReviewState(existingComment.body || "") || undefined,
+            depth: process.env.REVIEW_DEPTH || "deep",
+          });
         issueCommentBody = prepareDroidTrackingCommentBody(
           issueCommentBody,
           existingComment.body ?? "",
-          readPrCommentRunType(issueCommentBody, "issue-comment"),
+          commentType === "review_and_security"
+            ? COMBINED_REVIEW_COMMENT_RUN_TYPE
+            : prValidationRunType,
         );
+        if (reviewTracking && !hasSummaryMarker(issueCommentBody, checkName))
+          issueCommentBody = `${summaryMarker(checkName)}\n\n${issueCommentBody}`;
         response = await octokit.rest.issues.updateComment({
           owner,
           repo,

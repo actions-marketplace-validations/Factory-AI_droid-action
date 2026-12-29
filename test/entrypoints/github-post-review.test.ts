@@ -3,14 +3,13 @@ import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
 import {
-  MAX_GITHUB_REVIEW_BODY_BYTES,
   MAX_GITHUB_REVIEW_COMMENTS,
-  fallbackReviewBody,
   postGitHubReview,
   prepareGitHubReview,
   run,
-  type GitHubReviewClient,
 } from "../../src/entrypoints/github-post-review";
+import type { GitHubReviewCreateClient } from "../../src/github/operations/reviews";
+import { MAX_REVIEW_OUTPUT_BYTES } from "../../src/core/review/render/budget";
 import { buildUnifiedDiffIndex } from "../../src/core/review/validated/diff";
 import type { ValidatedReviewComment } from "../../src/core/review/validated/parse";
 import { createMockContext } from "../mockContext";
@@ -86,27 +85,14 @@ describe("prepareGitHubReview", () => {
   });
 });
 
-describe("fallbackReviewBody", () => {
-  it("includes each location, finding, and fallback reason", () => {
-    const body = fallbackReviewBody([
-      { comment: comment(), reason: "line is not part of the PR diff" },
-    ]);
-
-    expect(body).toContain("## Findings without inline anchors");
-    expect(body).toContain("`src/x.ts:10`");
-    expect(body).toContain("[P1] Finding");
-    expect(body).toContain("line is not part of the PR diff");
-  });
-});
-
 describe("postGitHubReview", () => {
-  it("creates one review containing inline and body-fallback findings", async () => {
+  it("creates one nonempty review and preserves fallback findings for the sticky summary", async () => {
     const createReview = mock(async (_payload: any) => ({
       data: { id: 123 },
     }));
     const client = {
       rest: { pulls: { createReview } },
-    } as GitHubReviewClient;
+    } as GitHubReviewCreateClient;
 
     const result = await postGitHubReview({
       client,
@@ -117,7 +103,7 @@ describe("postGitHubReview", () => {
       diff: DIFF,
     });
 
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       reviewId: 123,
       posted: 1,
       fallbackPosted: 1,
@@ -126,7 +112,17 @@ describe("postGitHubReview", () => {
     expect(createReview).toHaveBeenCalledTimes(1);
     const payload = createReview.mock.calls[0]![0] as any;
     expect(payload.comments).toHaveLength(1);
-    expect(payload.body).toContain("missing.ts:99");
+    expect(payload.body).toContain("Droid found 2 issues");
+    expect(payload.body).not.toContain("missing.ts:99");
+    expect(
+      result.findings?.find((finding) => finding.path === "missing.ts")
+        ?.outside_diff,
+    ).toBe(true);
+    expect(payload.comments[0].body).toContain("droid-finding:v1");
+    expect(payload.comments[0].body).toContain('alt="P1"');
+    expect(payload.comments[0].body).toContain(
+      "https://img.shields.io/badge/P1-orange",
+    );
     expect(payload.event).toBe("COMMENT");
     // Without a validated SHA the poster must not invent one.
     expect(payload).not.toHaveProperty("commit_id");
@@ -138,7 +134,7 @@ describe("postGitHubReview", () => {
     }));
     const client = {
       rest: { pulls: { createReview } },
-    } as GitHubReviewClient;
+    } as GitHubReviewCreateClient;
 
     await postGitHubReview({
       client,
@@ -162,7 +158,7 @@ describe("postGitHubReview", () => {
     }));
     const client = {
       rest: { pulls: { createReview } },
-    } as GitHubReviewClient;
+    } as GitHubReviewCreateClient;
 
     await postGitHubReview({
       client,
@@ -185,7 +181,7 @@ describe("postGitHubReview", () => {
     }));
     const client = {
       rest: { pulls: { createReview } },
-    } as GitHubReviewClient;
+    } as GitHubReviewCreateClient;
 
     const result = await postGitHubReview({
       client,
@@ -210,7 +206,7 @@ describe("postGitHubReview", () => {
     });
     const client = {
       rest: { pulls: { createReview } },
-    } as GitHubReviewClient;
+    } as GitHubReviewCreateClient;
 
     const result = await postGitHubReview({
       client,
@@ -227,13 +223,13 @@ describe("postGitHubReview", () => {
     expect(createReview).toHaveBeenCalledTimes(1);
   });
 
-  it("does not send a fallback body over GitHub's size budget", async () => {
+  it("never submits an outside-diff-only review, even for a large fallback", async () => {
     const createReview = mock(async (_payload: any) => ({
       data: { id: 789 },
     }));
     const client = {
       rest: { pulls: { createReview } },
-    } as GitHubReviewClient;
+    } as GitHubReviewCreateClient;
 
     const result = await postGitHubReview({
       client,
@@ -243,14 +239,15 @@ describe("postGitHubReview", () => {
       comments: [
         comment({
           path: "missing.ts",
-          body: "x".repeat(MAX_GITHUB_REVIEW_BODY_BYTES),
+          body: "x".repeat(MAX_REVIEW_OUTPUT_BYTES),
         }),
       ],
       diff: DIFF,
     });
 
-    expect(result.failures).toHaveLength(1);
-    expect(result.failures[0]!.error).toContain("review body budget");
+    expect(result.failures).toHaveLength(0);
+    expect(result.fallbackPosted).toBe(1);
+    expect(result.findings?.[0]?.outside_diff).toBe(true);
     expect(createReview).not.toHaveBeenCalled();
   });
 });
@@ -261,6 +258,8 @@ describe("github-post-review entrypoint", () => {
     "REVIEW_VALIDATED_PATH",
     "REVIEW_DIFF_PATH",
     "REVIEW_POST_RESULTS_PATH",
+    "REVIEW_SINGLE_PASS",
+    "REVIEW_HEAD_SHA",
     "GITHUB_TOKEN",
   ] as const;
   let savedEnv: Record<string, string | undefined>;
@@ -369,5 +368,107 @@ describe("github-post-review entrypoint", () => {
     expect(results.posted).toBe(0);
     expect(results.rejected).toBe(1);
     expect(results.summaryBody).toBe("LGTM — no issues found.");
+  });
+
+  it("enforces strict single-pass schema validation when REVIEW_SINGLE_PASS=true", async () => {
+    const HEAD_SHA = "0123456789abcdef0123456789abcdef01234567";
+    process.env.REVIEW_SINGLE_PASS = "true";
+    process.env.REVIEW_HEAD_SHA = HEAD_SHA;
+    const prompts = path.join(tmpDir, "droid-prompts");
+    await fs.writeFile(path.join(prompts, "pr.diff"), DIFF);
+    // Duplicate IDs are accepted leniently in two-pass mode but must fail closed in single-pass mode.
+    await fs.writeFile(
+      path.join(prompts, "review_validated.json"),
+      JSON.stringify({
+        version: 1,
+        meta: { headSha: HEAD_SHA },
+        results: [
+          {
+            status: "approved",
+            comment: {
+              ...comment(),
+              id: "dup-1",
+              title: "First finding",
+              severity: "P1",
+              verification: "checked",
+              commit_id: HEAD_SHA,
+            },
+          },
+          {
+            status: "approved",
+            comment: {
+              ...comment(),
+              id: "dup-1",
+              title: "Duplicate finding",
+              severity: "P1",
+              verification: "checked again",
+              commit_id: HEAD_SHA,
+            },
+          },
+        ],
+        reviewSummary: { body: "Duplicate findings." },
+      }),
+    );
+
+    const createReview = mock(async (_payload: any) => ({ data: { id: 1 } }));
+    const context = createMockContext({
+      isPR: true,
+      entityNumber: 42,
+      repository: { owner: "o", repo: "r", full_name: "o/r" },
+    });
+
+    await expect(
+      run({
+        context,
+        client: { rest: { pulls: { createReview } } },
+      }),
+    ).rejects.toThrow(/duplicate/i);
+    expect(createReview).not.toHaveBeenCalled();
+  });
+
+  it("posts valid single-pass review output when REVIEW_SINGLE_PASS=true", async () => {
+    const HEAD_SHA = "0123456789abcdef0123456789abcdef01234567";
+    process.env.REVIEW_SINGLE_PASS = "true";
+    process.env.REVIEW_HEAD_SHA = HEAD_SHA;
+    const prompts = path.join(tmpDir, "droid-prompts");
+    await fs.writeFile(path.join(prompts, "pr.diff"), DIFF);
+    await fs.writeFile(
+      path.join(prompts, "review_validated.json"),
+      JSON.stringify({
+        version: 1,
+        meta: { headSha: HEAD_SHA },
+        results: [
+          {
+            status: "approved",
+            comment: {
+              ...comment(),
+              id: "finding-1",
+              title: "Null check missing",
+              severity: "P1",
+              verification: "Traced caller in src/x.ts",
+              commit_id: HEAD_SHA,
+            },
+          },
+        ],
+        reviewSummary: { body: "One verified issue." },
+      }),
+    );
+
+    const createReview = mock(async (_payload: any) => ({ data: { id: 77 } }));
+    const context = createMockContext({
+      isPR: true,
+      entityNumber: 42,
+      repository: { owner: "o", repo: "r", full_name: "o/r" },
+    });
+
+    const results = await run({
+      context,
+      client: { rest: { pulls: { createReview } } },
+    });
+
+    expect(createReview).toHaveBeenCalledTimes(1);
+    expect(results.posted).toBe(1);
+    expect(results.approved).toBe(1);
+    expect(results.summaryBody).toBe("One verified issue.");
   });
 });

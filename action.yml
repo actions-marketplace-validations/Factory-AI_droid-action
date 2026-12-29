@@ -5,6 +5,8 @@ branding:
   color: "orange"
 
 inputs:
+  # Empty config-enabled inputs mean omitted. Effective defaults are documented
+  # below and resolved as built-in defaults < base .factory/review.yaml < inputs.
   trigger_phrase:
     description: "The trigger phrase to look for in comments or issue body"
     required: false
@@ -13,9 +15,9 @@ inputs:
     description: "The assignee username that triggers the action (e.g. @droid)"
     required: false
   label_trigger:
-    description: "The label that triggers the action (e.g. droid)"
+    description: "Unsupported legacy input. Label-triggered execution is disabled; use automatic_review or explicit mentions."
     required: false
-    default: "droid"
+    default: ""
   allowed_bots:
     description: "Comma-separated list of allowed bot usernames, or '*' to allow all bots. Empty string (default) allows no bots."
     required: false
@@ -56,29 +58,29 @@ inputs:
     required: false
     default: "false"
   automatic_review:
-    description: "Automatically run the review flow for pull request contexts without requiring an explicit @droid review command. Only supported for PR-related events."
+    description: "Run automatic code review without a mention. Effective default false; empty inherits base config."
     required: false
-    default: "false"
+    default: ""
   automatic_security_review:
-    description: "Automatically run the security review flow for pull request contexts without requiring an explicit @droid security command. Only supported for PR-related events."
+    description: "Run automatic security review. Effective default inherits automatic_review; explicit false opts out."
     required: false
-    default: "false"
+    default: ""
   security_model:
-    description: "Override the model used for security review (e.g., 'claude-sonnet-4-5-20250929', 'gpt-5.1-codex'). Only applies to security review flows."
+    description: "Advanced. Leave empty to use the review_depth preset (recommended). Falls back to review_model. If set, use a provider tier alias such as 'openai-latest-premium' or 'anthropic-latest-balanced'. Only applies to security review flows."
     required: false
     default: ""
   security_severity_threshold:
-    description: "Minimum severity to report in security reviews (critical, high, medium, low). Findings below this threshold will be filtered out."
+    description: "Minimum security severity: critical, high, medium (effective default), or low. Empty inherits base config."
     required: false
-    default: "medium"
+    default: ""
   security_block_on_critical:
-    description: "Submit REQUEST_CHANGES review when critical severity findings are detected."
+    description: "Fail the check run for critical security findings, never request changes. Effective default true."
     required: false
-    default: "true"
+    default: ""
   security_block_on_high:
-    description: "Submit REQUEST_CHANGES review when high severity findings are detected."
+    description: "Fail the check run for high security findings, never request changes. Effective default false."
     required: false
-    default: "false"
+    default: ""
   security_notify_team:
     description: "GitHub team to @mention on critical findings (e.g., '@org/security-team')."
     required: false
@@ -92,15 +94,15 @@ inputs:
     required: false
     default: "7"
   review_depth:
-    description: "Review depth preset: 'shallow' (fast, uses glm-5.2) or 'deep' (thorough, uses gpt-5.6-sol with high reasoning). Defaults to deep. Setting review_model or reasoning_effort explicitly overrides the preset values."
+    description: "Review depth: deep (effective default) or shallow. Empty inherits base-branch config; unknown values warn and use deep."
     required: false
-    default: "deep"
+    default: ""
   review_model:
-    description: "Override the model used for code review (e.g., 'claude-sonnet-4-5-20250929', 'gpt-5.1-codex'). If empty, the model is determined by review_depth."
+    description: "Advanced. Leave empty to use the review_depth preset (recommended). If set, use a provider tier alias such as 'openai-latest-premium' or 'anthropic-latest-balanced'; overrides the preset model. Applies to the review only: the autoapprove judge uses the model Factory serves."
     required: false
     default: ""
   reasoning_effort:
-    description: "Override reasoning effort for review flows (passed to Droid Exec as --reasoning-effort). If empty, determined by review_depth (shallow=default, deep=high)."
+    description: "Advanced. Leave empty to use the review_depth preset (recommended). Overrides the preset reasoning effort for review flows."
     required: false
     default: ""
   include_suggestions:
@@ -124,7 +126,7 @@ inputs:
     required: false
     default: "40"
   fill_model:
-    description: "Override the model used for PR description fill (e.g., 'claude-sonnet-4-5-20250929', 'gpt-5.1-codex'). Only applies to fill flows."
+    description: "Advanced. Leave empty to use the default model (recommended). If set, use a provider tier alias such as 'openai-latest-premium' or 'anthropic-latest-balanced'. Only applies to fill flows."
     required: false
     default: ""
   experimental_allowed_domains:
@@ -141,6 +143,10 @@ inputs:
     default: ""
   show_full_output:
     description: "Show full JSON output from Droid Exec. WARNING: This outputs ALL Droid messages including tool execution results which may contain secrets, API keys, or other sensitive information. These logs are publicly visible in GitHub Actions. Only enable for debugging in non-sensitive environments."
+    required: false
+    default: "false"
+  upload_debug_artifacts:
+    description: "Upload a droid-review-debug-<run_id> workflow artifact with Droid's logs, session transcripts and review prompts, for troubleshooting. Known credentials are redacted and Droid's MCP configuration is never included, but the files still contain pull request content and anything Droid printed. Anyone who can read the repository's Actions runs can download the artifact; on a public repository that is any signed-in GitHub user."
     required: false
     default: "false"
   ci_steward:
@@ -180,10 +186,153 @@ inputs:
     required: false
     default: ".github/droid-ci.yml"
 
+  review_summary:
+    description: "Summary location: comment (effective default), description, or off. Empty inherits base-branch config."
+    required: false
+    default: ""
+  review_summary_sections:
+    description: "Visible sections. Effective default: verdict,findings,changes,details; also diagram,risk,effort. Empty inherits base config; [] disables optional sections."
+    required: false
+    default: ""
+  review_badges:
+    description: "Severity badges: image (effective default), emoji, or text. Empty inherits base config."
+    required: false
+    default: ""
+  review_reactions:
+    description: "Lifecycle reactions: eyes while running, hooray when clean; a failed run is explained in the review summary instead. Effective default true; no thumbs-up/down."
+    required: false
+    default: ""
+  review_check_run:
+    description: "Create the Droid Review check run with the caller token. Effective default true; missing checks write warns once."
+    required: false
+    default: ""
+  review_check_name:
+    description: "Name of the Droid review check, for security-only runs too. Each name keeps its own summary comment and review state. Default: Droid Review, or Droid Security Review when security-only. Setting either default name is the same as leaving it empty."
+    required: false
+    default: ""
+  fail_on_severity:
+    description: "Fail the check at or above P0, P1, or P2. Effective default empty (no priority gate); off explicitly disables a base-config gate."
+    required: false
+    default: ""
+  review_incremental:
+    description: "Review only new commits after the first run. Effective default true; empty inherits base config."
+    required: false
+    default: ""
+  review_auto_resolve:
+    description: "Resolve verified fixed Droid threads. Effective default true; empty inherits base config."
+    required: false
+    default: ""
+  review_max_auto_runs:
+    description: "Auto-pause after this many automatic reviews. Effective default 0 (unlimited); explicit 0 overrides base config."
+    required: false
+    default: ""
+  show_dropped_findings:
+    description: "List validation-dropped candidates and reasons. Effective default false; empty inherits base config."
+    required: false
+    default: ""
+  include_agent_prompts:
+    description: "Include untrusted-data-safe AI agent prompts. Effective default true; empty inherits base config."
+    required: false
+    default: ""
+  fix_mode:
+    description: "Droid fix publishing mode: commit (effective default), pr, or off. Commit falls back to an authorized stacked PR for protected branches; inaccessible forks are refused."
+    required: false
+    default: ""
+  review_diagram:
+    description: "What changed diagram: auto (effective default) or off. Empty inherits base config."
+    required: false
+    default: ""
+  review_severity_threshold:
+    description: "Minimum reported finding priority: P0, P1, or P2 (effective default). Empty inherits base config."
+    required: false
+    default: ""
+  review_ignore_paths:
+    description: "Comma/newline-separated ignored globs. Effective default generated files, dist/build/coverage and lock files; [] disables ignores. Empty inherits base config."
+    required: false
+    default: ""
+  review_auto_triggers:
+    description: "Automatic PR event actions. Effective default opened,reopened,synchronize,ready_for_review. [] disables automatic event triggers."
+    required: false
+    default: ""
+  review_drafts:
+    description: "Review draft PRs automatically. Effective default false; manual review commands still run. Does not apply to autoapprove: Factory never scores a draft on an automatic run."
+    required: false
+    default: ""
+  review_effort:
+    description: "Show an evidence-based effort estimate. Effective default false; empty inherits base config."
+    required: false
+    default: ""
+  review_category_chips:
+    description: "Show finding category chips. Effective default false; empty inherits base config."
+    required: false
+    default: ""
+  review_suggest_reviewers:
+    description: "Suggest CODEOWNERS reviewers, never assign them. Effective default false."
+    required: false
+    default: ""
+  review_pre_merge_checks:
+    description: "Opt-in checks: title,description,linked_issue. Effective default none; [] explicitly clears base checks."
+    required: false
+    default: ""
+
+  automatic_approve:
+    description: "Preview. Set to 'true' to run pull request autoapprove automatically, after the review, on the events `run` selects: the action asks Factory whether to assess, runs the judge Factory serves against the exact head, and reports the answer back for Factory to publish. Factory's autoapprove settings can still skip the assessment. When it is 'true', an `@droid autoapprove` comment on a pull request runs a manual assessment; a workflow_dispatch with autoapprove_pr_number runs one whatever this says. Needs the id-token: write permission; without it the assessment is skipped with a warning and the review still runs."
+    required: false
+    default: ""
+  run:
+    description: "What this step runs: auto (default; decide from the event and automatic_approve), all (every supported capability; currently review and autoapprove), or a comma-separated list of review, autoapprove (for example review, autoapprove, or review,autoapprove). An explicit run value that names autoapprove enables autoapprove without setting automatic_approve: true. Use this instead of an if: on the step, which also stops autoapprove."
+    required: false
+    default: "auto"
+  autoapprove_pr_number:
+    description: "Pull request to assess for autoapprove. Empty uses the pull request of the triggering event."
+    required: false
+    default: ""
+  autoapprove_factory_api_key:
+    description: "Factory API key for autoapprove only: the begin and settle requests and the judge session. Empty uses factory_api_key. Set it when autoapprove_api_base_url is a Factory deployment that does not accept the review's key."
+    required: false
+    default: ""
+  autoapprove_api_base_url:
+    description: "Factory API host that answers the autoapprove begin and settle requests. Defaults to https://app.factory.ai."
+    required: false
+    default: ""
+  autoapprove_judge_api_base_url:
+    description: "Factory API host for the autoapprove judge session only. Empty uses the Droid CLI's default."
+    required: false
+    default: ""
+  autoapprove_dry_run:
+    description: "Set to 'true' to tell Factory the autoapprove assessment is a dry run."
+    required: false
+    default: ""
+  autoapprove_manual:
+    description: "Set to 'true' to make the run an explicit request to assess for autoapprove. Defaults to true for workflow_dispatch."
+    required: false
+    default: ""
 outputs:
   github_token:
-    description: "The GitHub token used by the action (Droid App token if available)"
+    description: "The GitHub token used by the action. A Factory Droid App token the action minted is revoked when the action finishes, so later steps that need a token should pass their own github_token."
     value: ${{ steps.prepare.outputs.github_token }}
+  review_base_sha:
+    description: "The pull request's base commit, which the review read .factory/review.yaml at. Empty when the event names no pull request. The autoapprove sub-action no longer needs it."
+    value: ${{ steps.prepare.outputs.review_base_sha }}
+  review_has_rules:
+    description: "Whether .factory/review.yaml at review_base_sha has a `rules` key: true or false, and empty when the file was not read. The autoapprove sub-action no longer needs it."
+    value: ${{ steps.prepare.outputs.review_has_rules }}
+
+  autoapprove_action:
+    description: "What Factory asked autoapprove to do: skip, hold or judge. Empty when no autoapprove assessment ran."
+    value: ${{ steps.autoapprove_begin.outputs.action }}
+  autoapprove_outcome:
+    description: "Set after an autoapprove judge run: approve, doNotApprove, unavailable, stale_head, skipped when Factory took the report and published nothing, unknown when Factory answered in a way this version does not know, or failed when Factory could not be asked or the result could not be reported. An autoapprove run that fails never fails the job: read this output to act on it."
+    value: ${{ steps.autoapprove_settle.outputs.outcome || steps.autoapprove_begin.outputs.outcome }}
+  autoapprove_head_sha:
+    description: "The head commit Factory named for an autoapprove hold or judge run."
+    value: ${{ steps.autoapprove_begin.outputs.head_sha }}
+  run_capabilities:
+    description: "Comma-separated canonical list of capabilities planned for this workflow run (for example review, autoapprove, review,autoapprove, or empty)."
+    value: ${{ steps.prepare.outputs.run_capabilities }}
+  run_output_path:
+    description: "Absolute path under runner.temp to droid-run-output.json written by the local run summary step, or empty if skipped."
+    value: ${{ steps.run_summary.outputs.run_output_path }}
 
 runs:
   using: "composite"
@@ -192,7 +341,7 @@ runs:
       if: inputs.path_to_bun_executable == ''
       uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # https://github.com/oven-sh/setup-bun/releases/tag/v2.0.2
       with:
-        bun-version: 1.2.11
+        bun-version: 1.4.5
 
     - name: Setup Custom Bun Path
       if: inputs.path_to_bun_executable != ''
@@ -209,20 +358,37 @@ runs:
         cd ${GITHUB_ACTION_PATH}
         bun install
 
+    # Every `bun run` passes --config=/dev/null --env-file=/dev/null. Bun
+    # otherwise loads bunfig.toml (including preload scripts) and .env files
+    # from the working directory, which is the caller's checkout, into a
+    # process that holds the job's credentials.
     - name: Prepare action
       id: prepare
-      shell: bash
+      shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
       run: |
-        bun run ${GITHUB_ACTION_PATH}/src/entrypoints/prepare.ts
+        bun --config=/dev/null --env-file=/dev/null run ${GITHUB_ACTION_PATH}/src/entrypoints/prepare.ts
       env:
+        DROID_GITHUB_ACTION_REF: ${{ github.action_ref }}
+        REVIEW_CONFIG_JSON: ""
+        WORKFLOW_GITHUB_TOKEN: ${{ github.token }}
+        LD_AUDIT: ""
+        LD_LIBRARY_PATH: ""
+        LD_PRELOAD: ""
+        NODE_PATH: ""
+        BUN_OPTIONS: ""
+        NODE_OPTIONS: ""
+        ENV: ""
+        BASH_ENV: ""
         FACTORY_API_KEY: ${{ inputs.factory_api_key }}
         TRIGGER_PHRASE: ${{ inputs.trigger_phrase }}
         ASSIGNEE_TRIGGER: ${{ inputs.assignee_trigger }}
         LABEL_TRIGGER: ${{ inputs.label_trigger }}
         OVERRIDE_GITHUB_TOKEN: ${{ inputs.github_token }}
+        SCOPE_APP_TOKEN: "true"
         ALLOWED_BOTS: ${{ inputs.allowed_bots }}
         ALLOWED_NON_WRITE_USERS: ${{ inputs.allowed_non_write_users }}
         GITHUB_RUN_ID: ${{ github.run_id }}
+        GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
         USE_STICKY_COMMENT: ${{ inputs.use_sticky_comment }}
         DEFAULT_WORKFLOW_TOKEN: ${{ github.token }}
         TRACK_PROGRESS: ${{ inputs.track_progress }}
@@ -254,7 +420,37 @@ runs:
         DROID_ARGS: ${{ inputs.droid_args }}
         INCLUDE_SUGGESTIONS: ${{ inputs.include_suggestions }}
         ALL_INPUTS: ${{ toJson(inputs) }}
+        # What runs: prepare decides once, and writes run_review,
+        # run_autoapprove, autoapprove_manual and run_reason. The prepare
+        # sub-action, which has no autoapprove steps, does not set
+        # AUTOAPPROVE_STEPS_AVAILABLE.
+        AUTOAPPROVE_STEPS_AVAILABLE: "true"
+        AUTOMATIC_APPROVE: ${{ inputs.automatic_approve }}
+        RUN_MODE: ${{ inputs.run }}
+        AUTOAPPROVE_PR_NUMBER: ${{ inputs.autoapprove_pr_number }}
 
+        REVIEW_SUMMARY: ${{ inputs.review_summary }}
+        REVIEW_SUMMARY_SECTIONS: ${{ inputs.review_summary_sections }}
+        REVIEW_BADGES: ${{ inputs.review_badges }}
+        REVIEW_REACTIONS: ${{ inputs.review_reactions }}
+        REVIEW_CHECK_RUN: ${{ inputs.review_check_run }}
+        REVIEW_CHECK_NAME: ${{ inputs.review_check_name }}
+        FAIL_ON_SEVERITY: ${{ inputs.fail_on_severity }}
+        REVIEW_INCREMENTAL: ${{ inputs.review_incremental }}
+        REVIEW_AUTO_RESOLVE: ${{ inputs.review_auto_resolve }}
+        REVIEW_MAX_AUTO_RUNS: ${{ inputs.review_max_auto_runs }}
+        SHOW_DROPPED_FINDINGS: ${{ inputs.show_dropped_findings }}
+        INCLUDE_AGENT_PROMPTS: ${{ inputs.include_agent_prompts }}
+        FIX_MODE: ${{ inputs.fix_mode }}
+        REVIEW_DIAGRAM: ${{ inputs.review_diagram }}
+        REVIEW_SEVERITY_THRESHOLD: ${{ inputs.review_severity_threshold }}
+        REVIEW_IGNORE_PATHS: ${{ inputs.review_ignore_paths }}
+        REVIEW_AUTO_TRIGGERS: ${{ inputs.review_auto_triggers }}
+        REVIEW_DRAFTS: ${{ inputs.review_drafts }}
+        REVIEW_EFFORT: ${{ inputs.review_effort }}
+        REVIEW_CATEGORY_CHIPS: ${{ inputs.review_category_chips }}
+        REVIEW_SUGGEST_REVIEWERS: ${{ inputs.review_suggest_reviewers }}
+        REVIEW_PRE_MERGE_CHECKS: ${{ inputs.review_pre_merge_checks }}
     - name: Install Base Action Dependencies
       if: steps.prepare.outputs.contains_trigger == 'true' && steps.prepare.outputs.steward_skipped != 'true'
       shell: bash
@@ -305,83 +501,671 @@ runs:
       env:
         EXPERIMENTAL_ALLOWED_DOMAINS: ${{ inputs.experimental_allowed_domains }}
 
-    - name: Install Security Plugin
+    # Only full-repository scans set install_security_skills. PR security
+    # reviews must not install this plugin: its security-review skill has the
+    # same name as the CLI's built-in one and a user-scope plugin skill wins,
+    # so the review would run the plugin's older copy.
+    - name: Install Security Scan Plugin
       if: steps.prepare.outputs.contains_trigger == 'true' && steps.prepare.outputs.steward_skipped != 'true' && steps.prepare.outputs.install_security_skills == 'true'
       shell: bash
       run: |
         echo "Installing security-engineer plugin from factory-plugins marketplace..."
         droid plugin marketplace add https://github.com/Factory-AI/factory-plugins 2>/dev/null || true
         droid plugin install security-engineer@factory-plugins --scope user 2>/dev/null || {
-          echo "Warning: Could not install security-engineer plugin. Security review may have limited functionality."
+          echo "Warning: Could not install security-engineer plugin. Security scan may have limited functionality."
         }
         echo "Security plugin installation complete"
+
+    - name: Freeze trusted Droid executable
+      id: review_cli
+      if: steps.prepare.outputs.contains_trigger == 'true' && steps.prepare.outputs.steward_skipped != 'true'
+      shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
+      run: |
+        bun --config=/dev/null --env-file=/dev/null run ${GITHUB_ACTION_PATH}/src/entrypoints/freeze-review-cli.ts
+      env:
+        BASH_ENV: ""
+        ENV: ""
+        NODE_OPTIONS: ""
+        BUN_OPTIONS: ""
+        NODE_PATH: ""
+        LD_PRELOAD: ""
+        LD_LIBRARY_PATH: ""
+        LD_AUDIT: ""
+        INPUT_PATH_TO_DROID_EXECUTABLE: ${{ inputs.path_to_droid_executable }}
+        REVIEW_SINGLE_PASS_READY: ${{ steps.prepare.outputs.command_mode == '' && steps.prepare.outputs.run_code_review == 'true' && steps.prepare.outputs.review_single_pass_ready == 'true' && 'true' || 'false' }}
+
+    - name: Review lifecycle candidates
+      if: steps.prepare.outputs.contains_trigger == 'true' && steps.prepare.outputs.steward_skipped != 'true' && steps.prepare.outputs.command_mode == '' && steps.prepare.outputs.run_code_review == 'true'
+      continue-on-error: true
+      shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
+      run: |
+        set -euo pipefail
+        # Execute only the publisher and runtime frozen before model execution.
+        for path in "$REVIEW_PUBLISHER_PATH" "$REVIEW_RUNTIME_PATH"; do
+          case "$path" in /*) ;; *) echo "Refusing a non-absolute review executable"; exit 1 ;; esac
+          if [ ! -f "$path" ] || [ -L "$path" ]; then
+            echo "Refusing a missing or symlinked review executable"
+            exit 1
+          fi
+        done
+        if [[ ! "$REVIEW_PUBLISHER_SHA256" =~ ^[a-f0-9]{64}$ ]] || [[ ! "$REVIEW_RUNTIME_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
+          echo "Missing trusted review executable digest"
+          exit 1
+        fi
+        if [ -x /usr/bin/sha256sum ]; then
+          digest_command=(/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/sha256sum --)
+        elif [ -x /usr/bin/shasum ]; then
+          digest_command=(/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/shasum -a256 --)
+        else
+          echo "No trusted SHA-256 verifier is available; refusing execution"
+          exit 1
+        fi
+        publisher_hash=$("${digest_command[@]}" "$REVIEW_PUBLISHER_PATH")
+        runtime_hash=$("${digest_command[@]}" "$REVIEW_RUNTIME_PATH")
+        if [ "${publisher_hash%% *}" != "$REVIEW_PUBLISHER_SHA256" ] || [ "${runtime_hash%% *}" != "$REVIEW_RUNTIME_SHA256" ]; then
+          echo "Review publisher or runtime changed during execution; refusing to publish"
+          exit 1
+        fi
+        /usr/bin/env -i \
+          DROID_EXEC_RUN_TYPE="${DROID_EXEC_RUN_TYPE:-}" \
+          PATH=/usr/bin:/bin \
+          GITHUB_OUTPUT="${GITHUB_OUTPUT:-}" GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" GITHUB_EVENT_PATH="${GITHUB_EVENT_PATH:-}" \
+          RUNNER_TEMP="${RUNNER_TEMP:-}" \
+          GITHUB_ACTOR="${GITHUB_ACTOR:-}" \
+          GITHUB_EVENT_NAME="${GITHUB_EVENT_NAME:-}" \
+          GITHUB_RUN_ID="${GITHUB_RUN_ID:-}" \
+          GITHUB_RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-}" \
+          GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-}" \
+          GITHUB_SERVER_URL="${GITHUB_SERVER_URL:-}" \
+          GITHUB_API_URL="${GITHUB_API_URL:-}" \
+          REVIEW_RUNTIME_SHA256="${REVIEW_RUNTIME_SHA256:-}" \
+          REVIEW_RUNTIME_PATH="${REVIEW_RUNTIME_PATH:-}" \
+          REVIEW_PUBLISHER_SHA256="${REVIEW_PUBLISHER_SHA256:-}" \
+          REVIEW_PUBLISHER_PATH="${REVIEW_PUBLISHER_PATH:-}" \
+          REVIEW_SKIPPED="${REVIEW_SKIPPED:-}" \
+          REVIEW_POSTED="${REVIEW_POSTED:-}" \
+          REVIEW_AUTOMATIC="${REVIEW_AUTOMATIC:-}" \
+          REVIEW_SECURITY_ONLY="${REVIEW_SECURITY_ONLY:-}" \
+          REVIEW_INCREMENTAL_BASE_SHA="${REVIEW_INCREMENTAL_BASE_SHA:-}" \
+          REVIEW_CONFIG_JSON="${REVIEW_CONFIG_JSON:-}" \
+          REVIEW_CHECK_NAME="${REVIEW_CHECK_NAME:-}" \
+          REVIEW_REACTION_KIND="${REVIEW_REACTION_KIND:-}" \
+          REVIEW_REACTION_TARGET="${REVIEW_REACTION_TARGET:-}" \
+          REVIEW_REACTION_ID="${REVIEW_REACTION_ID:-}" \
+          REVIEW_STARTED_AT="${REVIEW_STARTED_AT:-}" \
+          REVIEW_CHECK_ID="${REVIEW_CHECK_ID:-}" \
+          REVIEW_COMMENT_ID="${REVIEW_COMMENT_ID:-}" \
+          REVIEW_BASE_SHA="${REVIEW_BASE_SHA:-}" \
+          REPO_OWNER="${REPO_OWNER:-}" \
+          REPO_NAME="${REPO_NAME:-}" \
+          PR_NUMBER="${PR_NUMBER:-}" \
+          REVIEW_HEAD_SHA="${REVIEW_HEAD_SHA:-}" \
+          GITHUB_TOKEN="${GITHUB_TOKEN:-}" \
+          WORKFLOW_GITHUB_TOKEN="${WORKFLOW_GITHUB_TOKEN:-}" \
+          REVIEW_PHASE="${REVIEW_PHASE:-}" \
+          "$REVIEW_RUNTIME_PATH" --config=/dev/null --env-file=/dev/null run "$REVIEW_PUBLISHER_PATH"
+      env:
+        DROID_EXEC_RUN_TYPE: ${{ steps.prepare.outputs.droid_exec_run_type }}
+        RUNNER_TEMP: ${{ runner.temp }}
+        GITHUB_ACTOR: ${{ github.actor }}
+        GITHUB_EVENT_NAME: ${{ github.event_name }}
+        GITHUB_RUN_ID: ${{ github.run_id }}
+        GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        GITHUB_SERVER_URL: ${{ github.server_url }}
+        GITHUB_API_URL: ${{ github.api_url }}
+        REVIEW_RUNTIME_SHA256: ${{ steps.prepare.outputs.review_runtime_sha256 }}
+        REVIEW_RUNTIME_PATH: ${{ steps.prepare.outputs.review_runtime_path }}
+        REVIEW_PUBLISHER_SHA256: ${{ steps.prepare.outputs.review_lifecycle_publisher_sha256 }}
+        REVIEW_PUBLISHER_PATH: ${{ steps.prepare.outputs.review_lifecycle_publisher_path }}
+        REVIEW_SKIPPED: ${{ steps.prepare.outputs.review_skipped }}
+        REVIEW_POSTED: ${{ steps.post_review.outputs.review_posted }}
+        REVIEW_AUTOMATIC: ${{ steps.prepare.outputs.review_automatic }}
+        REVIEW_SECURITY_ONLY: ${{ steps.prepare.outputs.review_security_only }}
+        REVIEW_INCREMENTAL_BASE_SHA: ${{ steps.prepare.outputs.review_incremental_base_sha }}
+        REVIEW_CONFIG_JSON: ${{ steps.prepare.outputs.review_config_json }}
+        REVIEW_CHECK_NAME: ${{ inputs.review_check_name }}
+        LD_AUDIT: ""
+        LD_LIBRARY_PATH: ""
+        LD_PRELOAD: ""
+        NODE_PATH: ""
+        BUN_OPTIONS: ""
+        NODE_OPTIONS: ""
+        ENV: ""
+        BASH_ENV: ""
+        REVIEW_REACTION_KIND: ${{ steps.prepare.outputs.review_reaction_kind }}
+        REVIEW_REACTION_TARGET: ${{ steps.prepare.outputs.review_reaction_target }}
+        REVIEW_REACTION_ID: ${{ steps.prepare.outputs.review_reaction_id }}
+        REVIEW_STARTED_AT: ${{ steps.prepare.outputs.review_started_at }}
+        REVIEW_CHECK_ID: ${{ steps.prepare.outputs.review_check_id }}
+        REVIEW_COMMENT_ID: ${{ steps.prepare.outputs.review_comment_id }}
+        REVIEW_BASE_SHA: ${{ steps.prepare.outputs.review_base_sha }}
+        REPO_OWNER: ${{ steps.prepare.outputs.repo_owner }}
+        REPO_NAME: ${{ steps.prepare.outputs.repo_name }}
+        PR_NUMBER: ${{ steps.prepare.outputs.pr_number }}
+        REVIEW_HEAD_SHA: ${{ steps.prepare.outputs.review_head_sha }}
+        GITHUB_TOKEN: ${{ steps.prepare.outputs.github_token }}
+        WORKFLOW_GITHUB_TOKEN: ${{ github.token }}
+        REVIEW_PHASE: ${{ steps.review_cli.outputs.review_single_pass == 'true' && 'reviewing' || 'candidates' }}
 
     - name: Run Droid Exec
       id: droid
       if: steps.prepare.outputs.contains_trigger == 'true' && steps.prepare.outputs.steward_skipped != 'true'
-      shell: bash
+      shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
       run: |
 
         # Run the base-action
-        bun run ${GITHUB_ACTION_PATH}/base-action/src/index.ts
+        bun --config=/dev/null --env-file=/dev/null run ${GITHUB_ACTION_PATH}/base-action/src/index.ts
       env:
+        FACTORY_DROID_AUTO_UPDATE_ENABLED: "false"
+        LD_AUDIT: ""
+        LD_LIBRARY_PATH: ""
+        LD_PRELOAD: ""
+        NODE_PATH: ""
+        BUN_OPTIONS: ""
+        NODE_OPTIONS: ""
+        ENV: ""
+        BASH_ENV: ""
+        DROID_COMMAND_MODE: ${{ steps.prepare.outputs.command_mode }}
+        # The commit the CLI reads REVIEW.md from, not the checked-out change.
+        # Without one, a SHA no repository holds, so the CLI skips REVIEW.md.
+        FACTORY_REVIEW_BASE_REF: ${{ steps.prepare.outputs.run_code_review == 'true' && (steps.prepare.outputs.review_base_sha || '0000000000000000000000000000000000000000') || steps.prepare.outputs.review_base_sha }}
         # Base-action inputs
-        INPUT_PROMPT_FILE: ${{ runner.temp }}/droid-prompts/droid-prompt.txt
-        INPUT_SETTINGS: ${{ inputs.settings }}
-        INPUT_DROID_ARGS: ${{ steps.prepare.outputs.droid_args }}
-        INPUT_MCP_TOOLS: ${{ steps.prepare.outputs.mcp_tools }}
-        INPUT_EXPERIMENTAL_SLASH_COMMANDS_DIR: ${{ github.action_path }}/slash-commands
+        INPUT_PROMPT_FILE: ${{ steps.review_cli.outputs.review_single_pass == 'true' && format('{0}/droid-prompts/droid-prompt-single.txt', runner.temp) || format('{0}/droid-prompts/droid-prompt.txt', runner.temp) }}
+        INPUT_SETTINGS: ${{ steps.prepare.outputs.command_mode != '' && '{}' || inputs.settings }}
+        INPUT_DROID_ARGS: ${{ steps.review_cli.outputs.review_single_pass == 'true' && steps.prepare.outputs.droid_args_single || steps.prepare.outputs.droid_args }}
+        INPUT_MCP_TOOLS: ${{ steps.review_cli.outputs.review_single_pass == 'true' && '{"mcpServers":{}}' || (steps.prepare.outputs.command_mode == '' && steps.prepare.outputs.mcp_tools || '') }}
+        INPUT_EXPERIMENTAL_SLASH_COMMANDS_DIR: ${{ steps.prepare.outputs.command_mode == '' && format('{0}/slash-commands', github.action_path) || '' }}
         INPUT_ACTION_INPUTS_PRESENT: ${{ steps.prepare.outputs.action_inputs_present }}
-        INPUT_PATH_TO_DROID_EXECUTABLE: ${{ inputs.path_to_droid_executable }}
+        INPUT_PATH_TO_DROID_EXECUTABLE: ${{ steps.review_cli.outputs.review_single_pass == 'true' && steps.review_cli.outputs.review_cli_path || inputs.path_to_droid_executable }}
         INPUT_PATH_TO_BUN_EXECUTABLE: ${{ inputs.path_to_bun_executable }}
         INPUT_SHOW_FULL_OUTPUT: ${{ inputs.show_full_output }}
         INPUT_MAX_TURNS: ${{ steps.prepare.outputs.run_code_review == 'true' && inputs.review_candidates_max_turns || '' }}
+        INPUT_SINGLE_PASS_OUTPUT: ${{ steps.review_cli.outputs.review_single_pass == 'true' && inputs.review_validated_path || '' }}
 
         # Model configuration
-        GITHUB_TOKEN: ${{ steps.prepare.outputs.GITHUB_TOKEN }}
+        GITHUB_TOKEN: ${{ steps.prepare.outputs.command_mode == '' && steps.review_cli.outputs.review_single_pass != 'true' && steps.prepare.outputs.github_token || '' }}
         NODE_VERSION: ${{ env.NODE_VERSION }}
         DETAILED_PERMISSION_MESSAGES: "1"
         FACTORY_API_KEY: ${{ inputs.factory_api_key }}
 
+    - name: Publish Droid command result
+      # A failed preparation can leave a command mode without everything needed to post.
+      if: always() && steps.prepare.outcome == 'success' && (steps.prepare.outputs.command_mode == 'fix' || steps.prepare.outputs.command_mode == 'question')
+      shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
+      run: |
+        set -euo pipefail
+        # Never execute mutable action source or a model-selected runtime here.
+        # Both hashes were captured before the credential-free model started.
+        for path in "$COMMAND_PUBLISHER_PATH" "$COMMAND_RUNTIME_PATH"; do
+          case "$path" in /*) ;; *) echo "Refusing a non-absolute command executable"; exit 1 ;; esac
+          if [ ! -f "$path" ] || [ -L "$path" ]; then
+            echo "Refusing a missing or symlinked command executable"
+            exit 1
+          fi
+        done
+        if [[ ! "$COMMAND_PUBLISHER_SHA256" =~ ^[a-f0-9]{64}$ ]] || [[ ! "$COMMAND_RUNTIME_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
+          echo "Missing trusted command executable digest"
+          exit 1
+        fi
+        if [ -x /usr/bin/sha256sum ]; then
+          digest_command=(/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/sha256sum --)
+        elif [ -x /usr/bin/shasum ]; then
+          digest_command=(/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/shasum -a256 --)
+        else
+          echo "No trusted SHA-256 verifier is available; refusing execution"
+          exit 1
+        fi
+        publisher_hash=$("${digest_command[@]}" "$COMMAND_PUBLISHER_PATH")
+        runtime_hash=$("${digest_command[@]}" "$COMMAND_RUNTIME_PATH")
+        if [ "${publisher_hash%% *}" != "$COMMAND_PUBLISHER_SHA256" ] || [ "${runtime_hash%% *}" != "$COMMAND_RUNTIME_SHA256" ]; then
+          echo "Command publisher or runtime changed during execution; refusing to publish"
+          exit 1
+        fi
+        /usr/bin/env -i \
+          PATH=/usr/bin:/bin \
+          GITHUB_TOKEN="$GITHUB_TOKEN" GITHUB_API_URL="$GITHUB_API_URL" GITHUB_SERVER_URL="$GITHUB_SERVER_URL" \
+          COMMAND_MODE="$COMMAND_MODE" COMMAND_OUTPUT_PATH="$COMMAND_OUTPUT_PATH" \
+          COMMAND_EXPECTED_HEAD="$COMMAND_EXPECTED_HEAD" COMMAND_FIX_MODE="$COMMAND_FIX_MODE" \
+          COMMAND_ROOT_COMMENT_ID="$COMMAND_ROOT_COMMENT_ID" COMMAND_PR_NUMBER="$COMMAND_PR_NUMBER" \
+          COMMAND_ACTOR="$COMMAND_ACTOR" REPO_OWNER="$REPO_OWNER" REPO_NAME="$REPO_NAME" \
+          DROID_SUCCESS="$DROID_SUCCESS" \
+          "$COMMAND_RUNTIME_PATH" --config=/dev/null --env-file=/dev/null run "$COMMAND_PUBLISHER_PATH"
+      env:
+        GITHUB_API_URL: ${{ github.api_url }}
+        GITHUB_SERVER_URL: ${{ github.server_url }}
+        LD_AUDIT: ""
+        LD_LIBRARY_PATH: ""
+        LD_PRELOAD: ""
+        NODE_PATH: ""
+        BUN_OPTIONS: ""
+        NODE_OPTIONS: ""
+        ENV: ""
+        BASH_ENV: ""
+        GITHUB_TOKEN: ${{ steps.prepare.outputs.github_token }}
+        COMMAND_MODE: ${{ steps.prepare.outputs.command_mode }}
+        COMMAND_OUTPUT_PATH: ${{ steps.prepare.outputs.command_output_path }}
+        COMMAND_EXPECTED_HEAD: ${{ steps.prepare.outputs.command_expected_head }}
+        COMMAND_FIX_MODE: ${{ steps.prepare.outputs.command_fix_mode }}
+        COMMAND_ROOT_COMMENT_ID: ${{ steps.prepare.outputs.command_root_comment_id }}
+        COMMAND_PR_NUMBER: ${{ steps.prepare.outputs.command_pr_number }}
+        COMMAND_ACTOR: ${{ steps.prepare.outputs.command_actor }}
+        REPO_OWNER: ${{ github.repository_owner }}
+        REPO_NAME: ${{ github.event.repository.name }}
+        COMMAND_PUBLISHER_PATH: ${{ steps.prepare.outputs.command_publisher_path }}
+        COMMAND_PUBLISHER_SHA256: ${{ steps.prepare.outputs.command_publisher_sha256 }}
+        COMMAND_RUNTIME_PATH: ${{ steps.prepare.outputs.command_runtime_path }}
+        COMMAND_RUNTIME_SHA256: ${{ steps.prepare.outputs.command_runtime_sha256 }}
+        DROID_SUCCESS: ${{ steps.droid.outputs.conclusion == 'success' }}
     - name: CI Steward post-run
       if: steps.prepare.outputs.steward_skipped != 'true' && github.event_name == 'workflow_run' && steps.prepare.outputs.droid_comment_id && always()
-      shell: bash
+      shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
       run: |
-        bun run ${GITHUB_ACTION_PATH}/src/steward/postrun.ts
+        set -euo pipefail
+        for path in "${TRUSTED_TAIL_PATH:-}" "${TRUSTED_RUNTIME_PATH:-}"; do
+          case "$path" in /*) ;; *) echo "::warning::Trusted Steward executable is unavailable; refusing a mutable fallback"; exit 1 ;; esac
+          if [ ! -f "$path" ] || [ -L "$path" ]; then
+            echo "::warning::Refusing a missing or symlinked Steward executable"
+            exit 1
+          fi
+        done
+        if [[ ! "${TRUSTED_TAIL_SHA256:-}" =~ ^[a-f0-9]{64}$ ]] || [[ ! "${TRUSTED_RUNTIME_SHA256:-}" =~ ^[a-f0-9]{64}$ ]]; then
+          echo "::warning::Missing trusted Steward executable digest"
+          exit 1
+        fi
+        if [ -x /usr/bin/sha256sum ]; then
+          digest_command=(/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/sha256sum --)
+        elif [ -x /usr/bin/shasum ]; then
+          digest_command=(/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/shasum -a256 --)
+        else
+          echo "No trusted SHA-256 verifier is available; refusing execution"
+          exit 1
+        fi
+        publisher_hash=$("${digest_command[@]}" "$TRUSTED_TAIL_PATH")
+        runtime_hash=$("${digest_command[@]}" "$TRUSTED_RUNTIME_PATH")
+        if [ "${publisher_hash%% *}" != "$TRUSTED_TAIL_SHA256" ] || [ "${runtime_hash%% *}" != "$TRUSTED_RUNTIME_SHA256" ]; then
+          echo "::warning::Steward publisher or runtime changed; refusing to execute"
+          exit 1
+        fi
+        /usr/bin/env -i \
+          PATH=/usr/bin:/bin HOME="${HOME:-}" \
+          GITHUB_TOKEN="${GITHUB_TOKEN:-}" GITHUB_API_URL="${GITHUB_API_URL:-}" \
+          REPOSITORY="${REPOSITORY:-}" GITHUB_RUN_ID="${GITHUB_RUN_ID:-}" GITHUB_SERVER_URL="${GITHUB_SERVER_URL:-}" \
+          DROID_COMMENT_ID="${DROID_COMMENT_ID:-}" DROID_CONCLUSION="${DROID_CONCLUSION:-}" \
+          STEWARD_BASE_SHA="${STEWARD_BASE_SHA:-}" STEWARD_PROTECTED_PATHS="${STEWARD_PROTECTED_PATHS:-}" STEWARD_RUN_MARKER="${STEWARD_RUN_MARKER:-}" \
+          "$TRUSTED_RUNTIME_PATH" --config=/dev/null --env-file=/dev/null run "$TRUSTED_TAIL_PATH"
       env:
+        TRUSTED_TAIL_PATH: ${{ steps.prepare.outputs.review_steward_publisher_path }}
+        TRUSTED_TAIL_SHA256: ${{ steps.prepare.outputs.review_steward_publisher_sha256 }}
+        TRUSTED_RUNTIME_PATH: ${{ steps.prepare.outputs.review_runtime_path }}
+        TRUSTED_RUNTIME_SHA256: ${{ steps.prepare.outputs.review_runtime_sha256 }}
+        STEWARD_BASE_SHA: ${{ steps.prepare.outputs.steward_base_sha }}
+        STEWARD_PROTECTED_PATHS: ${{ steps.prepare.outputs.steward_protected_paths }}
+        STEWARD_RUN_MARKER: ${{ steps.prepare.outputs.steward_run_marker }}
+        HOME: ${{ steps.review_cli.outputs.review_home }}
+        GITHUB_API_URL: ${{ github.api_url }}
+        LD_AUDIT: ""
+        LD_LIBRARY_PATH: ""
+        LD_PRELOAD: ""
+        NODE_PATH: ""
+        BUN_OPTIONS: ""
+        NODE_OPTIONS: ""
+        ENV: ""
+        BASH_ENV: ""
         REPOSITORY: ${{ github.repository }}
         GITHUB_TOKEN: ${{ steps.prepare.outputs.github_token }}
         GITHUB_RUN_ID: ${{ github.run_id }}
+        GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
         GITHUB_SERVER_URL: ${{ github.server_url }}
         DROID_COMMENT_ID: ${{ steps.prepare.outputs.droid_comment_id }}
         DROID_CONCLUSION: ${{ steps.droid.outputs.conclusion }}
 
+    - name: Review lifecycle validated
+      if: steps.prepare.outputs.contains_trigger == 'true' && steps.prepare.outputs.steward_skipped != 'true' && steps.prepare.outputs.command_mode == '' && steps.prepare.outputs.run_code_review == 'true' && steps.review_cli.outputs.review_single_pass != 'true' && steps.droid.outputs.conclusion == 'success'
+      continue-on-error: true
+      shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
+      run: |
+        set -euo pipefail
+        # Execute only the publisher and runtime frozen before model execution.
+        for path in "$REVIEW_PUBLISHER_PATH" "$REVIEW_RUNTIME_PATH"; do
+          case "$path" in /*) ;; *) echo "Refusing a non-absolute review executable"; exit 1 ;; esac
+          if [ ! -f "$path" ] || [ -L "$path" ]; then
+            echo "Refusing a missing or symlinked review executable"
+            exit 1
+          fi
+        done
+        if [[ ! "$REVIEW_PUBLISHER_SHA256" =~ ^[a-f0-9]{64}$ ]] || [[ ! "$REVIEW_RUNTIME_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
+          echo "Missing trusted review executable digest"
+          exit 1
+        fi
+        if [ -x /usr/bin/sha256sum ]; then
+          digest_command=(/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/sha256sum --)
+        elif [ -x /usr/bin/shasum ]; then
+          digest_command=(/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/shasum -a256 --)
+        else
+          echo "No trusted SHA-256 verifier is available; refusing execution"
+          exit 1
+        fi
+        publisher_hash=$("${digest_command[@]}" "$REVIEW_PUBLISHER_PATH")
+        runtime_hash=$("${digest_command[@]}" "$REVIEW_RUNTIME_PATH")
+        if [ "${publisher_hash%% *}" != "$REVIEW_PUBLISHER_SHA256" ] || [ "${runtime_hash%% *}" != "$REVIEW_RUNTIME_SHA256" ]; then
+          echo "Review publisher or runtime changed during execution; refusing to publish"
+          exit 1
+        fi
+        /usr/bin/env -i \
+          DROID_EXEC_RUN_TYPE="${DROID_EXEC_RUN_TYPE:-}" \
+          PATH=/usr/bin:/bin \
+          GITHUB_OUTPUT="${GITHUB_OUTPUT:-}" GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" GITHUB_EVENT_PATH="${GITHUB_EVENT_PATH:-}" \
+          RUNNER_TEMP="${RUNNER_TEMP:-}" \
+          GITHUB_ACTOR="${GITHUB_ACTOR:-}" \
+          GITHUB_EVENT_NAME="${GITHUB_EVENT_NAME:-}" \
+          GITHUB_RUN_ID="${GITHUB_RUN_ID:-}" \
+          GITHUB_RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-}" \
+          GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-}" \
+          GITHUB_SERVER_URL="${GITHUB_SERVER_URL:-}" \
+          GITHUB_API_URL="${GITHUB_API_URL:-}" \
+          REVIEW_RUNTIME_SHA256="${REVIEW_RUNTIME_SHA256:-}" \
+          REVIEW_RUNTIME_PATH="${REVIEW_RUNTIME_PATH:-}" \
+          REVIEW_PUBLISHER_SHA256="${REVIEW_PUBLISHER_SHA256:-}" \
+          REVIEW_PUBLISHER_PATH="${REVIEW_PUBLISHER_PATH:-}" \
+          REVIEW_SKIPPED="${REVIEW_SKIPPED:-}" \
+          REVIEW_POSTED="${REVIEW_POSTED:-}" \
+          REVIEW_AUTOMATIC="${REVIEW_AUTOMATIC:-}" \
+          REVIEW_SECURITY_ONLY="${REVIEW_SECURITY_ONLY:-}" \
+          REVIEW_INCREMENTAL_BASE_SHA="${REVIEW_INCREMENTAL_BASE_SHA:-}" \
+          REVIEW_CONFIG_JSON="${REVIEW_CONFIG_JSON:-}" \
+          REVIEW_CHECK_NAME="${REVIEW_CHECK_NAME:-}" \
+          REVIEW_REACTION_KIND="${REVIEW_REACTION_KIND:-}" \
+          REVIEW_REACTION_TARGET="${REVIEW_REACTION_TARGET:-}" \
+          REVIEW_REACTION_ID="${REVIEW_REACTION_ID:-}" \
+          REVIEW_STARTED_AT="${REVIEW_STARTED_AT:-}" \
+          REVIEW_CHECK_ID="${REVIEW_CHECK_ID:-}" \
+          REVIEW_COMMENT_ID="${REVIEW_COMMENT_ID:-}" \
+          REVIEW_BASE_SHA="${REVIEW_BASE_SHA:-}" \
+          REPO_OWNER="${REPO_OWNER:-}" \
+          REPO_NAME="${REPO_NAME:-}" \
+          PR_NUMBER="${PR_NUMBER:-}" \
+          REVIEW_HEAD_SHA="${REVIEW_HEAD_SHA:-}" \
+          GITHUB_TOKEN="${GITHUB_TOKEN:-}" \
+          WORKFLOW_GITHUB_TOKEN="${WORKFLOW_GITHUB_TOKEN:-}" \
+          REVIEW_PHASE="${REVIEW_PHASE:-}" \
+          "$REVIEW_RUNTIME_PATH" --config=/dev/null --env-file=/dev/null run "$REVIEW_PUBLISHER_PATH"
+      env:
+        DROID_EXEC_RUN_TYPE: ${{ steps.prepare.outputs.droid_exec_run_type }}
+        RUNNER_TEMP: ${{ runner.temp }}
+        GITHUB_ACTOR: ${{ github.actor }}
+        GITHUB_EVENT_NAME: ${{ github.event_name }}
+        GITHUB_RUN_ID: ${{ github.run_id }}
+        GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        GITHUB_SERVER_URL: ${{ github.server_url }}
+        GITHUB_API_URL: ${{ github.api_url }}
+        REVIEW_RUNTIME_SHA256: ${{ steps.prepare.outputs.review_runtime_sha256 }}
+        REVIEW_RUNTIME_PATH: ${{ steps.prepare.outputs.review_runtime_path }}
+        REVIEW_PUBLISHER_SHA256: ${{ steps.prepare.outputs.review_lifecycle_publisher_sha256 }}
+        REVIEW_PUBLISHER_PATH: ${{ steps.prepare.outputs.review_lifecycle_publisher_path }}
+        REVIEW_SKIPPED: ${{ steps.prepare.outputs.review_skipped }}
+        REVIEW_POSTED: ${{ steps.post_review.outputs.review_posted }}
+        REVIEW_AUTOMATIC: ${{ steps.prepare.outputs.review_automatic }}
+        REVIEW_SECURITY_ONLY: ${{ steps.prepare.outputs.review_security_only }}
+        REVIEW_INCREMENTAL_BASE_SHA: ${{ steps.prepare.outputs.review_incremental_base_sha }}
+        REVIEW_CONFIG_JSON: ${{ steps.prepare.outputs.review_config_json }}
+        REVIEW_CHECK_NAME: ${{ inputs.review_check_name }}
+        LD_AUDIT: ""
+        LD_LIBRARY_PATH: ""
+        LD_PRELOAD: ""
+        NODE_PATH: ""
+        BUN_OPTIONS: ""
+        NODE_OPTIONS: ""
+        ENV: ""
+        BASH_ENV: ""
+        REVIEW_REACTION_KIND: ${{ steps.prepare.outputs.review_reaction_kind }}
+        REVIEW_REACTION_TARGET: ${{ steps.prepare.outputs.review_reaction_target }}
+        REVIEW_REACTION_ID: ${{ steps.prepare.outputs.review_reaction_id }}
+        REVIEW_STARTED_AT: ${{ steps.prepare.outputs.review_started_at }}
+        REVIEW_CHECK_ID: ${{ steps.prepare.outputs.review_check_id }}
+        REVIEW_COMMENT_ID: ${{ steps.prepare.outputs.review_comment_id }}
+        REVIEW_BASE_SHA: ${{ steps.prepare.outputs.review_base_sha }}
+        REPO_OWNER: ${{ steps.prepare.outputs.repo_owner }}
+        REPO_NAME: ${{ steps.prepare.outputs.repo_name }}
+        PR_NUMBER: ${{ steps.prepare.outputs.pr_number }}
+        REVIEW_HEAD_SHA: ${{ steps.prepare.outputs.review_head_sha }}
+        GITHUB_TOKEN: ${{ steps.prepare.outputs.github_token }}
+        WORKFLOW_GITHUB_TOKEN: ${{ github.token }}
+        REVIEW_PHASE: validated
+
     - name: Prepare validator
       id: prepare_validator
-      if: steps.prepare.outputs.contains_trigger == 'true' && steps.prepare.outputs.steward_skipped != 'true' && steps.prepare.outputs.run_code_review == 'true'
-      shell: bash
+      if: steps.prepare.outputs.contains_trigger == 'true' && steps.prepare.outputs.steward_skipped != 'true' && steps.prepare.outputs.run_code_review == 'true' && steps.review_cli.outputs.review_single_pass != 'true'
+      shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
       run: |
-        bun run ${GITHUB_ACTION_PATH}/src/entrypoints/prepare-validator.ts
+        set -euo pipefail
+        # Execute only the publisher and runtime frozen before model execution.
+        for path in "$REVIEW_PUBLISHER_PATH" "$REVIEW_RUNTIME_PATH"; do
+          case "$path" in /*) ;; *) echo "Refusing a non-absolute review executable"; exit 1 ;; esac
+          if [ ! -f "$path" ] || [ -L "$path" ]; then
+            echo "Refusing a missing or symlinked review executable"
+            exit 1
+          fi
+        done
+        if [[ ! "$REVIEW_PUBLISHER_SHA256" =~ ^[a-f0-9]{64}$ ]] || [[ ! "$REVIEW_RUNTIME_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
+          echo "Missing trusted review executable digest"
+          exit 1
+        fi
+        if [ -x /usr/bin/sha256sum ]; then
+          digest_command=(/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/sha256sum --)
+        elif [ -x /usr/bin/shasum ]; then
+          digest_command=(/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/shasum -a256 --)
+        else
+          echo "No trusted SHA-256 verifier is available; refusing execution"
+          exit 1
+        fi
+        publisher_hash=$("${digest_command[@]}" "$REVIEW_PUBLISHER_PATH")
+        runtime_hash=$("${digest_command[@]}" "$REVIEW_RUNTIME_PATH")
+        if [ "${publisher_hash%% *}" != "$REVIEW_PUBLISHER_SHA256" ] || [ "${runtime_hash%% *}" != "$REVIEW_RUNTIME_SHA256" ]; then
+          echo "Review publisher or runtime changed during execution; refusing to publish"
+          exit 1
+        fi
+        /usr/bin/env -i \
+          DROID_EXEC_RUN_TYPE="${DROID_EXEC_RUN_TYPE:-}" \
+          DROID_GITHUB_ACTION_REF="${DROID_GITHUB_ACTION_REF:-}" \
+          PATH=/usr/bin:/bin \
+          GITHUB_OUTPUT="${GITHUB_OUTPUT:-}" GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" GITHUB_EVENT_PATH="${GITHUB_EVENT_PATH:-}" \
+          RUNNER_TEMP="${RUNNER_TEMP:-}" \
+          GITHUB_ACTOR="${GITHUB_ACTOR:-}" \
+          GITHUB_EVENT_NAME="${GITHUB_EVENT_NAME:-}" \
+          GITHUB_RUN_ID="${GITHUB_RUN_ID:-}" \
+          GITHUB_RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-}" \
+          GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-}" \
+          GITHUB_SERVER_URL="${GITHUB_SERVER_URL:-}" \
+          GITHUB_API_URL="${GITHUB_API_URL:-}" \
+          REVIEW_SKIPPED="${REVIEW_SKIPPED:-}" \
+          REVIEW_POSTED="${REVIEW_POSTED:-}" \
+          REVIEW_SECURITY_ONLY="${REVIEW_SECURITY_ONLY:-}" \
+          REVIEW_AUTOMATIC="${REVIEW_AUTOMATIC:-}" \
+          REVIEW_INCREMENTAL_BASE_SHA="${REVIEW_INCREMENTAL_BASE_SHA:-}" \
+          REVIEW_HEAD_SHA="${REVIEW_HEAD_SHA:-}" \
+          REVIEW_CONFIG_JSON="${REVIEW_CONFIG_JSON:-}" \
+          REVIEW_RUNTIME_SHA256="${REVIEW_RUNTIME_SHA256:-}" \
+          REVIEW_RUNTIME_PATH="${REVIEW_RUNTIME_PATH:-}" \
+          REVIEW_PUBLISHER_SHA256="${REVIEW_PUBLISHER_SHA256:-}" \
+          REVIEW_PUBLISHER_PATH="${REVIEW_PUBLISHER_PATH:-}" \
+          GITHUB_TOKEN="${GITHUB_TOKEN:-}" \
+          FACTORY_API_KEY="${FACTORY_API_KEY:-}" \
+          REVIEW_VALIDATED_PATH="${REVIEW_VALIDATED_PATH:-}" \
+          REVIEW_CANDIDATES_PATH="${REVIEW_CANDIDATES_PATH:-}" \
+          DROID_COMMENT_ID="${DROID_COMMENT_ID:-}" \
+          REVIEW_DEPTH="${REVIEW_DEPTH:-}" \
+          REVIEW_MODEL="${REVIEW_MODEL:-}" \
+          REASONING_EFFORT="${REASONING_EFFORT:-}" \
+          INCLUDE_SUGGESTIONS="${INCLUDE_SUGGESTIONS:-}" \
+          "$REVIEW_RUNTIME_PATH" --config=/dev/null --env-file=/dev/null run "$REVIEW_PUBLISHER_PATH"
       env:
+        DROID_EXEC_RUN_TYPE: ${{ steps.prepare.outputs.droid_exec_run_type }}
+        DROID_GITHUB_ACTION_REF: ${{ github.action_ref }}
+        RUNNER_TEMP: ${{ runner.temp }}
+        GITHUB_ACTOR: ${{ github.actor }}
+        GITHUB_EVENT_NAME: ${{ github.event_name }}
+        GITHUB_RUN_ID: ${{ github.run_id }}
+        GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        GITHUB_SERVER_URL: ${{ github.server_url }}
+        GITHUB_API_URL: ${{ github.api_url }}
+        REVIEW_SKIPPED: ${{ steps.prepare.outputs.review_skipped }}
+        REVIEW_POSTED: ${{ steps.post_review.outputs.review_posted }}
+        REVIEW_SECURITY_ONLY: ${{ steps.prepare.outputs.review_security_only }}
+        REVIEW_AUTOMATIC: ${{ steps.prepare.outputs.review_automatic }}
+        REVIEW_INCREMENTAL_BASE_SHA: ${{ steps.prepare.outputs.review_incremental_base_sha }}
+        REVIEW_HEAD_SHA: ${{ steps.prepare.outputs.review_head_sha }}
+        REVIEW_CONFIG_JSON: ${{ steps.prepare.outputs.review_config_json }}
+        REVIEW_RUNTIME_SHA256: ${{ steps.prepare.outputs.review_runtime_sha256 }}
+        REVIEW_RUNTIME_PATH: ${{ steps.prepare.outputs.review_runtime_path }}
+        REVIEW_PUBLISHER_SHA256: ${{ steps.prepare.outputs.review_validator_publisher_sha256 }}
+        REVIEW_PUBLISHER_PATH: ${{ steps.prepare.outputs.review_validator_publisher_path }}
+        BASH_ENV: ""
+        ENV: ""
+        NODE_OPTIONS: ""
+        BUN_OPTIONS: ""
+        NODE_PATH: ""
+        LD_PRELOAD: ""
+        LD_LIBRARY_PATH: ""
+        LD_AUDIT: ""
+
         GITHUB_TOKEN: ${{ steps.prepare.outputs.github_token }}
         FACTORY_API_KEY: ${{ inputs.factory_api_key }}
         REVIEW_VALIDATED_PATH: ${{ inputs.review_validated_path }}
         REVIEW_CANDIDATES_PATH: ${{ inputs.review_candidates_path }}
         DROID_COMMENT_ID: ${{ steps.prepare.outputs.droid_comment_id }}
-        REVIEW_DEPTH: ${{ inputs.review_depth }}
-        REVIEW_MODEL: ${{ inputs.review_model }}
-        REASONING_EFFORT: ${{ inputs.reasoning_effort }}
+        # GitHub reads this environment variable before deciding whether to skip
+        # the step. If preparation stopped early, it may not have written JSON.
+        REVIEW_DEPTH: ${{ fromJSON(steps.prepare.outputs.review_config_json || '{}').review_depth }}
+        REVIEW_MODEL: ${{ steps.prepare.outputs.review_model }}
+        REASONING_EFFORT: ${{ steps.prepare.outputs.review_reasoning_effort != 'default' && steps.prepare.outputs.review_reasoning_effort || '' }}
         INCLUDE_SUGGESTIONS: ${{ inputs.include_suggestions }}
 
     - name: Run Droid Exec (validator)
       id: droid_validator
-      if: steps.prepare.outputs.contains_trigger == 'true' && steps.prepare.outputs.steward_skipped != 'true' && steps.prepare.outputs.run_code_review == 'true' && steps.prepare_validator.outputs.validator_should_run != 'false'
-      shell: bash
+      if: steps.prepare.outputs.contains_trigger == 'true' && steps.prepare.outputs.steward_skipped != 'true' && steps.prepare.outputs.run_code_review == 'true' && steps.review_cli.outputs.review_single_pass != 'true' && steps.prepare_validator.outputs.validator_should_run != 'false'
+      shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
       run: |
-
-        # Run the base-action
-        bun run ${GITHUB_ACTION_PATH}/base-action/src/index.ts
+        set -euo pipefail
+        # Execute only the publisher and runtime frozen before model execution.
+        for path in "$REVIEW_PUBLISHER_PATH" "$REVIEW_RUNTIME_PATH"; do
+          case "$path" in /*) ;; *) echo "Refusing a non-absolute review executable"; exit 1 ;; esac
+          if [ ! -f "$path" ] || [ -L "$path" ]; then
+            echo "Refusing a missing or symlinked review executable"
+            exit 1
+          fi
+        done
+        if [[ ! "$REVIEW_PUBLISHER_SHA256" =~ ^[a-f0-9]{64}$ ]] || [[ ! "$REVIEW_RUNTIME_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
+          echo "Missing trusted review executable digest"
+          exit 1
+        fi
+        if [ -x /usr/bin/sha256sum ]; then
+          digest_command=(/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/sha256sum --)
+        elif [ -x /usr/bin/shasum ]; then
+          digest_command=(/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/shasum -a256 --)
+        else
+          echo "No trusted SHA-256 verifier is available; refusing execution"
+          exit 1
+        fi
+        publisher_hash=$("${digest_command[@]}" "$REVIEW_PUBLISHER_PATH")
+        runtime_hash=$("${digest_command[@]}" "$REVIEW_RUNTIME_PATH")
+        if [ "${publisher_hash%% *}" != "$REVIEW_PUBLISHER_SHA256" ] || [ "${runtime_hash%% *}" != "$REVIEW_RUNTIME_SHA256" ]; then
+          echo "Review publisher or runtime changed during execution; refusing to publish"
+          exit 1
+        fi
+        case "$REVIEW_CLI_PATH" in /*) ;; *) echo "Refusing a non-absolute Droid executable"; exit 1 ;; esac
+        if [ ! -f "$REVIEW_CLI_PATH" ] || [ -L "$REVIEW_CLI_PATH" ] || [[ ! "$REVIEW_CLI_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
+          echo "Missing trusted Droid executable"
+          exit 1
+        fi
+        cli_hash=$("${digest_command[@]}" "$REVIEW_CLI_PATH")
+        if [ "${cli_hash%% *}" != "$REVIEW_CLI_SHA256" ]; then
+          echo "Droid executable changed during execution; refusing to run validator"
+          exit 1
+        fi
+        /usr/bin/env -i \
+          DROID_EXEC_RUN_TYPE="${DROID_EXEC_RUN_TYPE:-}" \
+          PATH="$PATH" \
+          GITHUB_OUTPUT="${GITHUB_OUTPUT:-}" GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" GITHUB_EVENT_PATH="${GITHUB_EVENT_PATH:-}" \
+          DROID_COMMAND_MODE="${DROID_COMMAND_MODE:-}" \
+          FACTORY_DROID_AUTO_UPDATE_ENABLED="${FACTORY_DROID_AUTO_UPDATE_ENABLED:-}" \
+          HOME="${HOME:-}" \
+          REVIEW_CLI_SHA256="${REVIEW_CLI_SHA256:-}" \
+          REVIEW_CLI_PATH="${REVIEW_CLI_PATH:-}" \
+          RUNNER_TEMP="${RUNNER_TEMP:-}" \
+          GITHUB_ACTOR="${GITHUB_ACTOR:-}" \
+          GITHUB_EVENT_NAME="${GITHUB_EVENT_NAME:-}" \
+          GITHUB_RUN_ID="${GITHUB_RUN_ID:-}" \
+          GITHUB_RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-}" \
+          GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-}" \
+          GITHUB_SERVER_URL="${GITHUB_SERVER_URL:-}" \
+          GITHUB_API_URL="${GITHUB_API_URL:-}" \
+          REVIEW_SKIPPED="${REVIEW_SKIPPED:-}" \
+          REVIEW_POSTED="${REVIEW_POSTED:-}" \
+          REVIEW_SECURITY_ONLY="${REVIEW_SECURITY_ONLY:-}" \
+          REVIEW_AUTOMATIC="${REVIEW_AUTOMATIC:-}" \
+          REVIEW_INCREMENTAL_BASE_SHA="${REVIEW_INCREMENTAL_BASE_SHA:-}" \
+          REVIEW_HEAD_SHA="${REVIEW_HEAD_SHA:-}" \
+          FACTORY_REVIEW_BASE_REF="${FACTORY_REVIEW_BASE_REF:-}" \
+          REVIEW_CONFIG_JSON="${REVIEW_CONFIG_JSON:-}" \
+          REVIEW_RUNTIME_SHA256="${REVIEW_RUNTIME_SHA256:-}" \
+          REVIEW_RUNTIME_PATH="${REVIEW_RUNTIME_PATH:-}" \
+          REVIEW_PUBLISHER_SHA256="${REVIEW_PUBLISHER_SHA256:-}" \
+          REVIEW_PUBLISHER_PATH="${REVIEW_PUBLISHER_PATH:-}" \
+          INPUT_PROMPT_FILE="${INPUT_PROMPT_FILE:-}" \
+          INPUT_SETTINGS="${INPUT_SETTINGS:-}" \
+          INPUT_DROID_ARGS="${INPUT_DROID_ARGS:-}" \
+          INPUT_MCP_TOOLS="${INPUT_MCP_TOOLS:-}" \
+          INPUT_EXPERIMENTAL_SLASH_COMMANDS_DIR="${INPUT_EXPERIMENTAL_SLASH_COMMANDS_DIR:-}" \
+          INPUT_ACTION_INPUTS_PRESENT="${INPUT_ACTION_INPUTS_PRESENT:-}" \
+          INPUT_PATH_TO_DROID_EXECUTABLE="${INPUT_PATH_TO_DROID_EXECUTABLE:-}" \
+          INPUT_PATH_TO_BUN_EXECUTABLE="${INPUT_PATH_TO_BUN_EXECUTABLE:-}" \
+          INPUT_SHOW_FULL_OUTPUT="${INPUT_SHOW_FULL_OUTPUT:-}" \
+          INPUT_MAX_TURNS="${INPUT_MAX_TURNS:-}" \
+          NODE_VERSION="${NODE_VERSION:-}" \
+          DETAILED_PERMISSION_MESSAGES="${DETAILED_PERMISSION_MESSAGES:-}" \
+          FACTORY_API_KEY="${FACTORY_API_KEY:-}" \
+          "$REVIEW_RUNTIME_PATH" --config=/dev/null --env-file=/dev/null run "$REVIEW_PUBLISHER_PATH"
       env:
+        DROID_EXEC_RUN_TYPE: ${{ steps.prepare.outputs.droid_exec_run_type }}
+        DROID_COMMAND_MODE: ""
+        FACTORY_DROID_AUTO_UPDATE_ENABLED: "false"
+        HOME: ${{ steps.review_cli.outputs.review_home }}
+        PATH: ${{ steps.review_cli.outputs.review_path }}
+        REVIEW_CLI_SHA256: ${{ steps.review_cli.outputs.review_cli_sha256 }}
+        REVIEW_CLI_PATH: ${{ steps.review_cli.outputs.review_cli_path }}
+        RUNNER_TEMP: ${{ runner.temp }}
+        GITHUB_ACTOR: ${{ github.actor }}
+        GITHUB_EVENT_NAME: ${{ github.event_name }}
+        GITHUB_RUN_ID: ${{ github.run_id }}
+        GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        GITHUB_SERVER_URL: ${{ github.server_url }}
+        GITHUB_API_URL: ${{ github.api_url }}
+        REVIEW_SKIPPED: ${{ steps.prepare.outputs.review_skipped }}
+        REVIEW_POSTED: ${{ steps.post_review.outputs.review_posted }}
+        REVIEW_SECURITY_ONLY: ${{ steps.prepare.outputs.review_security_only }}
+        REVIEW_AUTOMATIC: ${{ steps.prepare.outputs.review_automatic }}
+        REVIEW_INCREMENTAL_BASE_SHA: ${{ steps.prepare.outputs.review_incremental_base_sha }}
+        REVIEW_HEAD_SHA: ${{ steps.prepare.outputs.review_head_sha }}
+        # The commit the CLI reads REVIEW.md from, not the checked-out change.
+        # Without one, a SHA no repository holds, so the CLI skips REVIEW.md.
+        FACTORY_REVIEW_BASE_REF: ${{ steps.prepare.outputs.review_base_sha || '0000000000000000000000000000000000000000' }}
+        REVIEW_CONFIG_JSON: ${{ steps.prepare.outputs.review_config_json }}
+        REVIEW_RUNTIME_SHA256: ${{ steps.prepare.outputs.review_runtime_sha256 }}
+        REVIEW_RUNTIME_PATH: ${{ steps.prepare.outputs.review_runtime_path }}
+        REVIEW_PUBLISHER_SHA256: ${{ steps.prepare.outputs.review_runner_publisher_sha256 }}
+        REVIEW_PUBLISHER_PATH: ${{ steps.prepare.outputs.review_runner_publisher_path }}
+        BASH_ENV: ""
+        ENV: ""
+        NODE_OPTIONS: ""
+        BUN_OPTIONS: ""
+        NODE_PATH: ""
+        LD_PRELOAD: ""
+        LD_LIBRARY_PATH: ""
+        LD_AUDIT: ""
         # Base-action inputs
         INPUT_PROMPT_FILE: ${{ runner.temp }}/droid-prompts/droid-prompt.txt
         INPUT_SETTINGS: ${{ inputs.settings }}
@@ -389,75 +1173,1180 @@ runs:
         INPUT_MCP_TOOLS: ${{ steps.prepare_validator.outputs.mcp_tools }}
         INPUT_EXPERIMENTAL_SLASH_COMMANDS_DIR: ${{ github.action_path }}/slash-commands
         INPUT_ACTION_INPUTS_PRESENT: ${{ steps.prepare.outputs.action_inputs_present }}
-        INPUT_PATH_TO_DROID_EXECUTABLE: ${{ inputs.path_to_droid_executable }}
+        INPUT_PATH_TO_DROID_EXECUTABLE: ${{ steps.review_cli.outputs.review_cli_path }}
         INPUT_PATH_TO_BUN_EXECUTABLE: ${{ inputs.path_to_bun_executable }}
         INPUT_SHOW_FULL_OUTPUT: ${{ inputs.show_full_output }}
         INPUT_MAX_TURNS: ${{ inputs.review_validator_max_turns }}
 
-        # No GITHUB_TOKEN here on purpose: the validator only reads files and
-        # writes review_validated.json, and it keeps `Execute`. Withholding the
-        # token means a prompt injection in the diff has no credential to
-        # reach the GitHub API with; the post_review step below does the write.
+        # No GITHUB_TOKEN here: the validator only reads files and writes
+        # review_validated.json, and the post_review step below does the write.
+        # This narrows what a prompt injection in the diff can reach, but it is
+        # not a boundary: the validator keeps `Execute` and runs as the same
+        # user as the rest of the job, whose processes still hold credentials.
         NODE_VERSION: ${{ env.NODE_VERSION }}
         DETAILED_PERMISSION_MESSAGES: "1"
         FACTORY_API_KEY: ${{ inputs.factory_api_key }}
 
+    - name: Review lifecycle posted
+      if: steps.prepare.outputs.contains_trigger == 'true' && steps.prepare.outputs.steward_skipped != 'true' && steps.prepare.outputs.command_mode == '' && steps.prepare.outputs.run_code_review == 'true' && ((steps.review_cli.outputs.review_single_pass == 'true' && steps.droid.outputs.conclusion == 'success') || (steps.review_cli.outputs.review_single_pass != 'true' && steps.droid_validator.outputs.conclusion == 'success'))
+      continue-on-error: true
+      shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
+      run: |
+        set -euo pipefail
+        # Execute only the publisher and runtime frozen before model execution.
+        for path in "$REVIEW_PUBLISHER_PATH" "$REVIEW_RUNTIME_PATH"; do
+          case "$path" in /*) ;; *) echo "Refusing a non-absolute review executable"; exit 1 ;; esac
+          if [ ! -f "$path" ] || [ -L "$path" ]; then
+            echo "Refusing a missing or symlinked review executable"
+            exit 1
+          fi
+        done
+        if [[ ! "$REVIEW_PUBLISHER_SHA256" =~ ^[a-f0-9]{64}$ ]] || [[ ! "$REVIEW_RUNTIME_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
+          echo "Missing trusted review executable digest"
+          exit 1
+        fi
+        if [ -x /usr/bin/sha256sum ]; then
+          digest_command=(/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/sha256sum --)
+        elif [ -x /usr/bin/shasum ]; then
+          digest_command=(/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/shasum -a256 --)
+        else
+          echo "No trusted SHA-256 verifier is available; refusing execution"
+          exit 1
+        fi
+        publisher_hash=$("${digest_command[@]}" "$REVIEW_PUBLISHER_PATH")
+        runtime_hash=$("${digest_command[@]}" "$REVIEW_RUNTIME_PATH")
+        if [ "${publisher_hash%% *}" != "$REVIEW_PUBLISHER_SHA256" ] || [ "${runtime_hash%% *}" != "$REVIEW_RUNTIME_SHA256" ]; then
+          echo "Review publisher or runtime changed during execution; refusing to publish"
+          exit 1
+        fi
+        /usr/bin/env -i \
+          DROID_EXEC_RUN_TYPE="${DROID_EXEC_RUN_TYPE:-}" \
+          PATH=/usr/bin:/bin \
+          GITHUB_OUTPUT="${GITHUB_OUTPUT:-}" GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" GITHUB_EVENT_PATH="${GITHUB_EVENT_PATH:-}" \
+          RUNNER_TEMP="${RUNNER_TEMP:-}" \
+          GITHUB_ACTOR="${GITHUB_ACTOR:-}" \
+          GITHUB_EVENT_NAME="${GITHUB_EVENT_NAME:-}" \
+          GITHUB_RUN_ID="${GITHUB_RUN_ID:-}" \
+          GITHUB_RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-}" \
+          GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-}" \
+          GITHUB_SERVER_URL="${GITHUB_SERVER_URL:-}" \
+          GITHUB_API_URL="${GITHUB_API_URL:-}" \
+          REVIEW_RUNTIME_SHA256="${REVIEW_RUNTIME_SHA256:-}" \
+          REVIEW_RUNTIME_PATH="${REVIEW_RUNTIME_PATH:-}" \
+          REVIEW_PUBLISHER_SHA256="${REVIEW_PUBLISHER_SHA256:-}" \
+          REVIEW_PUBLISHER_PATH="${REVIEW_PUBLISHER_PATH:-}" \
+          REVIEW_SKIPPED="${REVIEW_SKIPPED:-}" \
+          REVIEW_POSTED="${REVIEW_POSTED:-}" \
+          REVIEW_AUTOMATIC="${REVIEW_AUTOMATIC:-}" \
+          REVIEW_SECURITY_ONLY="${REVIEW_SECURITY_ONLY:-}" \
+          REVIEW_INCREMENTAL_BASE_SHA="${REVIEW_INCREMENTAL_BASE_SHA:-}" \
+          REVIEW_CONFIG_JSON="${REVIEW_CONFIG_JSON:-}" \
+          REVIEW_CHECK_NAME="${REVIEW_CHECK_NAME:-}" \
+          REVIEW_REACTION_KIND="${REVIEW_REACTION_KIND:-}" \
+          REVIEW_REACTION_TARGET="${REVIEW_REACTION_TARGET:-}" \
+          REVIEW_REACTION_ID="${REVIEW_REACTION_ID:-}" \
+          REVIEW_STARTED_AT="${REVIEW_STARTED_AT:-}" \
+          REVIEW_CHECK_ID="${REVIEW_CHECK_ID:-}" \
+          REVIEW_COMMENT_ID="${REVIEW_COMMENT_ID:-}" \
+          REVIEW_BASE_SHA="${REVIEW_BASE_SHA:-}" \
+          REPO_OWNER="${REPO_OWNER:-}" \
+          REPO_NAME="${REPO_NAME:-}" \
+          PR_NUMBER="${PR_NUMBER:-}" \
+          REVIEW_HEAD_SHA="${REVIEW_HEAD_SHA:-}" \
+          GITHUB_TOKEN="${GITHUB_TOKEN:-}" \
+          WORKFLOW_GITHUB_TOKEN="${WORKFLOW_GITHUB_TOKEN:-}" \
+          REVIEW_PHASE="${REVIEW_PHASE:-}" \
+          "$REVIEW_RUNTIME_PATH" --config=/dev/null --env-file=/dev/null run "$REVIEW_PUBLISHER_PATH"
+      env:
+        DROID_EXEC_RUN_TYPE: ${{ steps.prepare.outputs.droid_exec_run_type }}
+        RUNNER_TEMP: ${{ runner.temp }}
+        GITHUB_ACTOR: ${{ github.actor }}
+        GITHUB_EVENT_NAME: ${{ github.event_name }}
+        GITHUB_RUN_ID: ${{ github.run_id }}
+        GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        GITHUB_SERVER_URL: ${{ github.server_url }}
+        GITHUB_API_URL: ${{ github.api_url }}
+        REVIEW_RUNTIME_SHA256: ${{ steps.prepare.outputs.review_runtime_sha256 }}
+        REVIEW_RUNTIME_PATH: ${{ steps.prepare.outputs.review_runtime_path }}
+        REVIEW_PUBLISHER_SHA256: ${{ steps.prepare.outputs.review_lifecycle_publisher_sha256 }}
+        REVIEW_PUBLISHER_PATH: ${{ steps.prepare.outputs.review_lifecycle_publisher_path }}
+        REVIEW_SKIPPED: ${{ steps.prepare.outputs.review_skipped }}
+        REVIEW_POSTED: ${{ steps.post_review.outputs.review_posted }}
+        REVIEW_AUTOMATIC: ${{ steps.prepare.outputs.review_automatic }}
+        REVIEW_SECURITY_ONLY: ${{ steps.prepare.outputs.review_security_only }}
+        REVIEW_INCREMENTAL_BASE_SHA: ${{ steps.prepare.outputs.review_incremental_base_sha }}
+        REVIEW_CONFIG_JSON: ${{ steps.prepare.outputs.review_config_json }}
+        REVIEW_CHECK_NAME: ${{ inputs.review_check_name }}
+        LD_AUDIT: ""
+        LD_LIBRARY_PATH: ""
+        LD_PRELOAD: ""
+        NODE_PATH: ""
+        BUN_OPTIONS: ""
+        NODE_OPTIONS: ""
+        ENV: ""
+        BASH_ENV: ""
+        REVIEW_REACTION_KIND: ${{ steps.prepare.outputs.review_reaction_kind }}
+        REVIEW_REACTION_TARGET: ${{ steps.prepare.outputs.review_reaction_target }}
+        REVIEW_REACTION_ID: ${{ steps.prepare.outputs.review_reaction_id }}
+        REVIEW_STARTED_AT: ${{ steps.prepare.outputs.review_started_at }}
+        REVIEW_CHECK_ID: ${{ steps.prepare.outputs.review_check_id }}
+        REVIEW_COMMENT_ID: ${{ steps.prepare.outputs.review_comment_id }}
+        REVIEW_BASE_SHA: ${{ steps.prepare.outputs.review_base_sha }}
+        REPO_OWNER: ${{ steps.prepare.outputs.repo_owner }}
+        REPO_NAME: ${{ steps.prepare.outputs.repo_name }}
+        PR_NUMBER: ${{ steps.prepare.outputs.pr_number }}
+        REVIEW_HEAD_SHA: ${{ steps.prepare.outputs.review_head_sha }}
+        GITHUB_TOKEN: ${{ steps.prepare.outputs.github_token }}
+        WORKFLOW_GITHUB_TOKEN: ${{ github.token }}
+        REVIEW_PHASE: ${{ steps.review_cli.outputs.review_single_pass == 'true' && 'posting' || 'posted' }}
+
     - name: Post review
       id: post_review
-      if: steps.prepare.outputs.contains_trigger == 'true' && steps.prepare.outputs.steward_skipped != 'true' && steps.prepare.outputs.run_code_review == 'true' && steps.prepare_validator.outputs.validator_should_run != 'false' && steps.droid_validator.outputs.conclusion == 'success'
-      shell: bash
+      if: steps.prepare.outputs.command_mode == '' && steps.prepare.outputs.contains_trigger == 'true' && steps.prepare.outputs.steward_skipped != 'true' && steps.prepare.outputs.run_code_review == 'true' && ((steps.review_cli.outputs.review_single_pass == 'true' && steps.droid.outputs.conclusion == 'success') || (steps.review_cli.outputs.review_single_pass != 'true' && steps.prepare_validator.outputs.validator_should_run != 'false' && steps.droid_validator.outputs.conclusion == 'success'))
+      shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
       run: |
-        bun run ${GITHUB_ACTION_PATH}/src/entrypoints/github-post-review.ts
+        set -euo pipefail
+        # Execute only the publisher and runtime frozen before model execution.
+        for path in "$REVIEW_PUBLISHER_PATH" "$REVIEW_RUNTIME_PATH"; do
+          case "$path" in /*) ;; *) echo "Refusing a non-absolute review executable"; exit 1 ;; esac
+          if [ ! -f "$path" ] || [ -L "$path" ]; then
+            echo "Refusing a missing or symlinked review executable"
+            exit 1
+          fi
+        done
+        if [[ ! "$REVIEW_PUBLISHER_SHA256" =~ ^[a-f0-9]{64}$ ]] || [[ ! "$REVIEW_RUNTIME_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
+          echo "Missing trusted review executable digest"
+          exit 1
+        fi
+        if [ -x /usr/bin/sha256sum ]; then
+          digest_command=(/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/sha256sum --)
+        elif [ -x /usr/bin/shasum ]; then
+          digest_command=(/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/shasum -a256 --)
+        else
+          echo "No trusted SHA-256 verifier is available; refusing execution"
+          exit 1
+        fi
+        publisher_hash=$("${digest_command[@]}" "$REVIEW_PUBLISHER_PATH")
+        runtime_hash=$("${digest_command[@]}" "$REVIEW_RUNTIME_PATH")
+        if [ "${publisher_hash%% *}" != "$REVIEW_PUBLISHER_SHA256" ] || [ "${runtime_hash%% *}" != "$REVIEW_RUNTIME_SHA256" ]; then
+          echo "Review publisher or runtime changed during execution; refusing to publish"
+          exit 1
+        fi
+        /usr/bin/env -i \
+          DROID_EXEC_RUN_TYPE="${DROID_EXEC_RUN_TYPE:-}" \
+          PATH=/usr/bin:/bin \
+          GITHUB_OUTPUT="${GITHUB_OUTPUT:-}" GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" GITHUB_EVENT_PATH="${GITHUB_EVENT_PATH:-}" \
+          RUNNER_TEMP="${RUNNER_TEMP:-}" \
+          GITHUB_ACTOR="${GITHUB_ACTOR:-}" \
+          GITHUB_EVENT_NAME="${GITHUB_EVENT_NAME:-}" \
+          GITHUB_RUN_ID="${GITHUB_RUN_ID:-}" \
+          GITHUB_RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-}" \
+          GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-}" \
+          GITHUB_SERVER_URL="${GITHUB_SERVER_URL:-}" \
+          GITHUB_API_URL="${GITHUB_API_URL:-}" \
+          REVIEW_RUNTIME_SHA256="${REVIEW_RUNTIME_SHA256:-}" \
+          REVIEW_RUNTIME_PATH="${REVIEW_RUNTIME_PATH:-}" \
+          REVIEW_PUBLISHER_SHA256="${REVIEW_PUBLISHER_SHA256:-}" \
+          REVIEW_PUBLISHER_PATH="${REVIEW_PUBLISHER_PATH:-}" \
+          REVIEW_SKIPPED="${REVIEW_SKIPPED:-}" \
+          REVIEW_POSTED="${REVIEW_POSTED:-}" \
+          REVIEW_AUTOMATIC="${REVIEW_AUTOMATIC:-}" \
+          REVIEW_SECURITY_ONLY="${REVIEW_SECURITY_ONLY:-}" \
+          REVIEW_INCREMENTAL_BASE_SHA="${REVIEW_INCREMENTAL_BASE_SHA:-}" \
+          REVIEW_CONFIG_JSON="${REVIEW_CONFIG_JSON:-}" \
+          REVIEW_CHECK_NAME="${REVIEW_CHECK_NAME:-}" \
+          REVIEW_REACTION_KIND="${REVIEW_REACTION_KIND:-}" \
+          REVIEW_REACTION_TARGET="${REVIEW_REACTION_TARGET:-}" \
+          REVIEW_REACTION_ID="${REVIEW_REACTION_ID:-}" \
+          REVIEW_STARTED_AT="${REVIEW_STARTED_AT:-}" \
+          REVIEW_CHECK_ID="${REVIEW_CHECK_ID:-}" \
+          REVIEW_COMMENT_ID="${REVIEW_COMMENT_ID:-}" \
+          REVIEW_BASE_SHA="${REVIEW_BASE_SHA:-}" \
+          REVIEW_HEAD_SHA="${REVIEW_HEAD_SHA:-}" \
+          PR_NUMBER="${PR_NUMBER:-}" \
+          REPO_NAME="${REPO_NAME:-}" \
+          REPO_OWNER="${REPO_OWNER:-}" \
+          WORKFLOW_GITHUB_TOKEN="${WORKFLOW_GITHUB_TOKEN:-}" \
+          GITHUB_TOKEN="${GITHUB_TOKEN:-}" \
+          REVIEW_VALIDATED_PATH="${REVIEW_VALIDATED_PATH:-}" \
+          REVIEW_DIFF_PATH="${REVIEW_DIFF_PATH:-}" \
+          REVIEW_POST_RESULTS_PATH="${REVIEW_POST_RESULTS_PATH:-}" \
+          REVIEW_MODEL="${REVIEW_MODEL:-}" \
+          REASONING_EFFORT="${REASONING_EFFORT:-}" \
+          MODEL_FALLBACK_NOTE="${MODEL_FALLBACK_NOTE:-}" \
+          REVIEW_SINGLE_PASS="${REVIEW_SINGLE_PASS:-}" \
+          "$REVIEW_RUNTIME_PATH" --config=/dev/null --env-file=/dev/null run "$REVIEW_PUBLISHER_PATH"
       env:
+        DROID_EXEC_RUN_TYPE: ${{ steps.prepare.outputs.droid_exec_run_type }}
+        REASONING_EFFORT: ${{ steps.prepare.outputs.review_reasoning_effort }}
+        REVIEW_MODEL: ${{ steps.prepare.outputs.review_model }}
+        MODEL_FALLBACK_NOTE: ${{ steps.prepare.outputs.model_fallback_note || steps.prepare_validator.outputs.model_fallback_note || steps.droid.outputs.model_fallback_note || steps.droid_validator.outputs.model_fallback_note || '' }}
+        RUNNER_TEMP: ${{ runner.temp }}
+        GITHUB_ACTOR: ${{ github.actor }}
+        GITHUB_EVENT_NAME: ${{ github.event_name }}
+        GITHUB_RUN_ID: ${{ github.run_id }}
+        GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        GITHUB_SERVER_URL: ${{ github.server_url }}
+        GITHUB_API_URL: ${{ github.api_url }}
+        REVIEW_RUNTIME_SHA256: ${{ steps.prepare.outputs.review_runtime_sha256 }}
+        REVIEW_RUNTIME_PATH: ${{ steps.prepare.outputs.review_runtime_path }}
+        REVIEW_PUBLISHER_SHA256: ${{ steps.prepare.outputs.review_post_publisher_sha256 }}
+        REVIEW_PUBLISHER_PATH: ${{ steps.prepare.outputs.review_post_publisher_path }}
+        REVIEW_SKIPPED: ${{ steps.prepare.outputs.review_skipped }}
+        REVIEW_POSTED: ${{ steps.post_review.outputs.review_posted }}
+        REVIEW_AUTOMATIC: ${{ steps.prepare.outputs.review_automatic }}
+        REVIEW_SECURITY_ONLY: ${{ steps.prepare.outputs.review_security_only }}
+        REVIEW_INCREMENTAL_BASE_SHA: ${{ steps.prepare.outputs.review_incremental_base_sha }}
+        REVIEW_CONFIG_JSON: ${{ steps.prepare.outputs.review_config_json }}
+        REVIEW_CHECK_NAME: ${{ inputs.review_check_name }}
+        LD_AUDIT: ""
+        LD_LIBRARY_PATH: ""
+        LD_PRELOAD: ""
+        NODE_PATH: ""
+        BUN_OPTIONS: ""
+        NODE_OPTIONS: ""
+        ENV: ""
+        BASH_ENV: ""
+        REVIEW_REACTION_KIND: ${{ steps.prepare.outputs.review_reaction_kind }}
+        REVIEW_REACTION_TARGET: ${{ steps.prepare.outputs.review_reaction_target }}
+        REVIEW_REACTION_ID: ${{ steps.prepare.outputs.review_reaction_id }}
+        REVIEW_STARTED_AT: ${{ steps.prepare.outputs.review_started_at }}
+        REVIEW_CHECK_ID: ${{ steps.prepare.outputs.review_check_id }}
+        REVIEW_COMMENT_ID: ${{ steps.prepare.outputs.review_comment_id }}
+        REVIEW_BASE_SHA: ${{ steps.prepare.outputs.review_base_sha }}
+        REVIEW_HEAD_SHA: ${{ steps.prepare.outputs.review_head_sha }}
+        PR_NUMBER: ${{ steps.prepare.outputs.pr_number }}
+        REPO_NAME: ${{ steps.prepare.outputs.repo_name }}
+        REPO_OWNER: ${{ steps.prepare.outputs.repo_owner }}
+        WORKFLOW_GITHUB_TOKEN: ${{ github.token }}
         GITHUB_TOKEN: ${{ steps.prepare.outputs.github_token }}
         REVIEW_VALIDATED_PATH: ${{ inputs.review_validated_path }}
         REVIEW_DIFF_PATH: ${{ runner.temp }}/droid-prompts/pr.diff
         REVIEW_POST_RESULTS_PATH: ${{ runner.temp }}/droid-prompts/review_post_results.json
+        REVIEW_SINGLE_PASS: ${{ steps.review_cli.outputs.review_single_pass }}
 
     - name: Update comment with job link
-      if: steps.prepare.outputs.contains_trigger == 'true' && steps.prepare.outputs.steward_skipped != 'true' && steps.prepare.outputs.droid_comment_id && github.event_name != 'workflow_run' && always()
-      shell: bash
+      if: steps.prepare.outputs.command_mode == '' && steps.prepare.outputs.contains_trigger == 'true' && steps.prepare.outputs.steward_skipped != 'true' && steps.prepare.outputs.droid_comment_id && github.event_name != 'workflow_run' && always()
+      shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
       run: |
-        bun run ${GITHUB_ACTION_PATH}/src/entrypoints/update-comment-link.ts
+        set -euo pipefail
+        # Execute only the publisher and runtime frozen before model execution.
+        for path in "$REVIEW_PUBLISHER_PATH" "$REVIEW_RUNTIME_PATH"; do
+          case "$path" in /*) ;; *) echo "Refusing a non-absolute review executable"; exit 1 ;; esac
+          if [ ! -f "$path" ] || [ -L "$path" ]; then
+            echo "Refusing a missing or symlinked review executable"
+            exit 1
+          fi
+        done
+        if [[ ! "$REVIEW_PUBLISHER_SHA256" =~ ^[a-f0-9]{64}$ ]] || [[ ! "$REVIEW_RUNTIME_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
+          echo "Missing trusted review executable digest"
+          exit 1
+        fi
+        if [ -x /usr/bin/sha256sum ]; then
+          digest_command=(/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/sha256sum --)
+        elif [ -x /usr/bin/shasum ]; then
+          digest_command=(/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/shasum -a256 --)
+        else
+          echo "No trusted SHA-256 verifier is available; refusing execution"
+          exit 1
+        fi
+        publisher_hash=$("${digest_command[@]}" "$REVIEW_PUBLISHER_PATH")
+        runtime_hash=$("${digest_command[@]}" "$REVIEW_RUNTIME_PATH")
+        if [ "${publisher_hash%% *}" != "$REVIEW_PUBLISHER_SHA256" ] || [ "${runtime_hash%% *}" != "$REVIEW_RUNTIME_SHA256" ]; then
+          echo "Review publisher or runtime changed during execution; refusing to publish"
+          exit 1
+        fi
+        /usr/bin/env -i \
+          DROID_EXEC_RUN_TYPE="${DROID_EXEC_RUN_TYPE:-}" \
+          PATH=/usr/bin:/bin \
+          GITHUB_OUTPUT="${GITHUB_OUTPUT:-}" GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" GITHUB_EVENT_PATH="${GITHUB_EVENT_PATH:-}" \
+          RUNNER_TEMP="${RUNNER_TEMP:-}" \
+          GITHUB_ACTOR="${GITHUB_ACTOR:-}" \
+          GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-}" \
+          GITHUB_SERVER_URL="${GITHUB_SERVER_URL:-}" \
+          GITHUB_API_URL="${GITHUB_API_URL:-}" \
+          REVIEW_RUNTIME_SHA256="${REVIEW_RUNTIME_SHA256:-}" \
+          REVIEW_RUNTIME_PATH="${REVIEW_RUNTIME_PATH:-}" \
+          REVIEW_PUBLISHER_SHA256="${REVIEW_PUBLISHER_SHA256:-}" \
+          REVIEW_PUBLISHER_PATH="${REVIEW_PUBLISHER_PATH:-}" \
+          REVIEW_SKIPPED="${REVIEW_SKIPPED:-}" \
+          REVIEW_POSTED="${REVIEW_POSTED:-}" \
+          REVIEW_AUTOMATIC="${REVIEW_AUTOMATIC:-}" \
+          REVIEW_SECURITY_ONLY="${REVIEW_SECURITY_ONLY:-}" \
+          REVIEW_INCREMENTAL_BASE_SHA="${REVIEW_INCREMENTAL_BASE_SHA:-}" \
+          REVIEW_CONFIG_JSON="${REVIEW_CONFIG_JSON:-}" \
+          REVIEW_CHECK_NAME="${REVIEW_CHECK_NAME:-}" \
+          REVIEW_REACTION_KIND="${REVIEW_REACTION_KIND:-}" \
+          REVIEW_REACTION_TARGET="${REVIEW_REACTION_TARGET:-}" \
+          REVIEW_REACTION_ID="${REVIEW_REACTION_ID:-}" \
+          REVIEW_STARTED_AT="${REVIEW_STARTED_AT:-}" \
+          REVIEW_CHECK_ID="${REVIEW_CHECK_ID:-}" \
+          REVIEW_COMMENT_ID="${REVIEW_COMMENT_ID:-}" \
+          REVIEW_BASE_SHA="${REVIEW_BASE_SHA:-}" \
+          REVIEW_HEAD_SHA="${REVIEW_HEAD_SHA:-}" \
+          REPO_NAME="${REPO_NAME:-}" \
+          REPO_OWNER="${REPO_OWNER:-}" \
+          WORKFLOW_GITHUB_TOKEN="${WORKFLOW_GITHUB_TOKEN:-}" \
+          REPOSITORY="${REPOSITORY:-}" \
+          PR_NUMBER="${PR_NUMBER:-}" \
+          DROID_COMMENT_ID="${DROID_COMMENT_ID:-}" \
+          GITHUB_RUN_ID="${GITHUB_RUN_ID:-}" \
+          GITHUB_RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-}" \
+          GITHUB_TOKEN="${GITHUB_TOKEN:-}" \
+          GITHUB_EVENT_NAME="${GITHUB_EVENT_NAME:-}" \
+          TRIGGER_COMMENT_ID="${TRIGGER_COMMENT_ID:-}" \
+          IS_PR="${IS_PR:-}" \
+          DROID_SUCCESS="${DROID_SUCCESS:-}" \
+          TRIGGER_USERNAME="${TRIGGER_USERNAME:-}" \
+          PREPARE_SUCCESS="${PREPARE_SUCCESS:-}" \
+          PREPARE_ERROR="${PREPARE_ERROR:-}" \
+          PREPARE_ERROR_CODE="${PREPARE_ERROR_CODE:-}" \
+          DROID_ERROR_MESSAGE="${DROID_ERROR_MESSAGE:-}" \
+          DROID_ERROR_CODE="${DROID_ERROR_CODE:-}" \
+          DROID_VALIDATOR_ERROR_MESSAGE="${DROID_VALIDATOR_ERROR_MESSAGE:-}" \
+          DROID_VALIDATOR_ERROR_CODE="${DROID_VALIDATOR_ERROR_CODE:-}" \
+          DROID_POST_ERROR_MESSAGE="${DROID_POST_ERROR_MESSAGE:-}" \
+          DROID_POST_ERROR_CODE="${DROID_POST_ERROR_CODE:-}" \
+          REVIEW_POST_RESULTS_PATH="${REVIEW_POST_RESULTS_PATH:-}" \
+          MODEL_FALLBACK_NOTE="${MODEL_FALLBACK_NOTE:-}" \
+          USE_STICKY_COMMENT="${USE_STICKY_COMMENT:-}" \
+          TRACK_PROGRESS="${TRACK_PROGRESS:-}" \
+          AUTOMATIC_REVIEW="${AUTOMATIC_REVIEW:-}" \
+          AUTOMATIC_SECURITY_REVIEW="${AUTOMATIC_SECURITY_REVIEW:-}" \
+          "$REVIEW_RUNTIME_PATH" --config=/dev/null --env-file=/dev/null run "$REVIEW_PUBLISHER_PATH"
       env:
+        DROID_EXEC_RUN_TYPE: ${{ steps.prepare.outputs.droid_exec_run_type }}
+        RUNNER_TEMP: ${{ runner.temp }}
+        GITHUB_ACTOR: ${{ github.actor }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        GITHUB_SERVER_URL: ${{ github.server_url }}
+        GITHUB_API_URL: ${{ github.api_url }}
+        REVIEW_RUNTIME_SHA256: ${{ steps.prepare.outputs.review_runtime_sha256 }}
+        REVIEW_RUNTIME_PATH: ${{ steps.prepare.outputs.review_runtime_path }}
+        REVIEW_PUBLISHER_SHA256: ${{ steps.prepare.outputs.review_tracking_publisher_sha256 }}
+        REVIEW_PUBLISHER_PATH: ${{ steps.prepare.outputs.review_tracking_publisher_path }}
+        REVIEW_SKIPPED: ${{ steps.prepare.outputs.review_skipped }}
+        REVIEW_POSTED: ${{ steps.post_review.outputs.review_posted }}
+        REVIEW_AUTOMATIC: ${{ steps.prepare.outputs.review_automatic }}
+        REVIEW_SECURITY_ONLY: ${{ steps.prepare.outputs.review_security_only }}
+        REVIEW_INCREMENTAL_BASE_SHA: ${{ steps.prepare.outputs.review_incremental_base_sha }}
+        REVIEW_CONFIG_JSON: ${{ steps.prepare.outputs.review_config_json }}
+        REVIEW_CHECK_NAME: ${{ inputs.review_check_name }}
+        LD_AUDIT: ""
+        LD_LIBRARY_PATH: ""
+        LD_PRELOAD: ""
+        NODE_PATH: ""
+        BUN_OPTIONS: ""
+        NODE_OPTIONS: ""
+        ENV: ""
+        BASH_ENV: ""
+        REVIEW_REACTION_KIND: ${{ steps.prepare.outputs.review_reaction_kind }}
+        REVIEW_REACTION_TARGET: ${{ steps.prepare.outputs.review_reaction_target }}
+        REVIEW_REACTION_ID: ${{ steps.prepare.outputs.review_reaction_id }}
+        REVIEW_STARTED_AT: ${{ steps.prepare.outputs.review_started_at }}
+        REVIEW_CHECK_ID: ${{ steps.prepare.outputs.review_check_id }}
+        REVIEW_COMMENT_ID: ${{ steps.prepare.outputs.review_comment_id }}
+        REVIEW_BASE_SHA: ${{ steps.prepare.outputs.review_base_sha }}
+        REVIEW_HEAD_SHA: ${{ steps.prepare.outputs.review_head_sha }}
+        REPO_NAME: ${{ github.event.repository.name }}
+        REPO_OWNER: ${{ github.repository_owner }}
+        WORKFLOW_GITHUB_TOKEN: ${{ github.token }}
         REPOSITORY: ${{ github.repository }}
         PR_NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
         DROID_COMMENT_ID: ${{ steps.prepare.outputs.droid_comment_id }}
         GITHUB_RUN_ID: ${{ github.run_id }}
+        GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
         GITHUB_TOKEN: ${{ steps.prepare.outputs.GITHUB_TOKEN }}
         GITHUB_EVENT_NAME: ${{ github.event_name }}
         TRIGGER_COMMENT_ID: ${{ github.event.comment.id }}
         IS_PR: ${{ github.event.issue.pull_request != null || github.event_name == 'pull_request_target' || github.event_name == 'pull_request_review_comment' }}
-        DROID_SUCCESS: ${{ (steps.prepare.outputs.run_code_review == 'true' && ((steps.prepare_validator.outputs.validator_should_run == 'false' && steps.droid.outputs.conclusion == 'success') || (steps.prepare_validator.outputs.validator_should_run != 'false' && steps.droid.outputs.conclusion == 'success' && steps.droid_validator.outputs.conclusion == 'success' && steps.post_review.outputs.conclusion == 'success'))) || (steps.prepare.outputs.run_code_review != 'true' && steps.droid.outputs.conclusion == 'success') }}
+        DROID_SUCCESS: ${{ (steps.prepare.outputs.run_code_review == 'true' && ((steps.review_cli.outputs.review_single_pass == 'true' && steps.droid.outputs.conclusion == 'success' && steps.post_review.outputs.conclusion == 'success') || (steps.review_cli.outputs.review_single_pass != 'true' && ((steps.prepare_validator.outputs.validator_should_run == 'false' && steps.droid.outputs.conclusion == 'success') || (steps.prepare_validator.outputs.validator_should_run != 'false' && steps.droid.outputs.conclusion == 'success' && steps.droid_validator.outputs.conclusion == 'success' && steps.post_review.outputs.conclusion == 'success'))))) || (steps.prepare.outputs.run_code_review != 'true' && steps.droid.outputs.conclusion == 'success') }}
         TRIGGER_USERNAME: ${{ github.event.comment.user.login || github.event.issue.user.login || github.event.pull_request.user.login || github.event.sender.login || github.triggering_actor || github.actor || '' }}
         PREPARE_SUCCESS: ${{ steps.prepare.outcome == 'success' }}
         PREPARE_ERROR: ${{ steps.prepare.outputs.prepare_error || '' }}
+        PREPARE_ERROR_CODE: ${{ steps.prepare.outputs.prepare_error_code || '' }}
         DROID_ERROR_MESSAGE: ${{ steps.droid.outputs.error_message || '' }}
+        DROID_ERROR_CODE: ${{ steps.droid.outputs.error_code || '' }}
         DROID_VALIDATOR_ERROR_MESSAGE: ${{ steps.droid_validator.outputs.error_message || '' }}
+        DROID_VALIDATOR_ERROR_CODE: ${{ steps.droid_validator.outputs.error_code || '' }}
         DROID_POST_ERROR_MESSAGE: ${{ steps.post_review.outputs.error_message || '' }}
+        DROID_POST_ERROR_CODE: ${{ steps.post_review.outputs.error_code || '' }}
         REVIEW_POST_RESULTS_PATH: ${{ runner.temp }}/droid-prompts/review_post_results.json
         MODEL_FALLBACK_NOTE: ${{ steps.prepare.outputs.model_fallback_note || steps.prepare_validator.outputs.model_fallback_note || steps.droid.outputs.model_fallback_note || steps.droid_validator.outputs.model_fallback_note || '' }}
         USE_STICKY_COMMENT: ${{ inputs.use_sticky_comment }}
         TRACK_PROGRESS: ${{ inputs.track_progress }}
-        AUTOMATIC_REVIEW: ${{ inputs.automatic_review }}
-        AUTOMATIC_SECURITY_REVIEW: ${{ inputs.automatic_security_review }}
+        AUTOMATIC_REVIEW: ${{ inputs.automatic_review || env.AUTOMATIC_REVIEW }}
+        AUTOMATIC_SECURITY_REVIEW: ${{ steps.prepare.outputs.run_security_review }}
 
-    - name: Collect .factory debug files
-      if: always() && steps.prepare.outputs.contains_trigger == 'true' && steps.prepare.outputs.steward_skipped != 'true'
-      shell: bash
+    - name: Review lifecycle finalize
+      if: always() && steps.prepare.outputs.contains_trigger == 'true' && steps.prepare.outputs.command_mode == '' && github.event_name != 'workflow_run' && steps.prepare.outputs.run_code_review == 'true'
+      continue-on-error: true
+      shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
       run: |
-        if [ -d "$HOME/.factory" ]; then
-          cp -r "$HOME/.factory" "${{ runner.temp }}/.factory"
+        set -euo pipefail
+        # Execute only the publisher and runtime frozen before model execution.
+        for path in "$REVIEW_PUBLISHER_PATH" "$REVIEW_RUNTIME_PATH"; do
+          case "$path" in /*) ;; *) echo "Refusing a non-absolute review executable"; exit 1 ;; esac
+          if [ ! -f "$path" ] || [ -L "$path" ]; then
+            echo "Refusing a missing or symlinked review executable"
+            exit 1
+          fi
+        done
+        if [[ ! "$REVIEW_PUBLISHER_SHA256" =~ ^[a-f0-9]{64}$ ]] || [[ ! "$REVIEW_RUNTIME_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
+          echo "Missing trusted review executable digest"
+          exit 1
         fi
+        if [ -x /usr/bin/sha256sum ]; then
+          digest_command=(/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/sha256sum --)
+        elif [ -x /usr/bin/shasum ]; then
+          digest_command=(/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/shasum -a256 --)
+        else
+          echo "No trusted SHA-256 verifier is available; refusing execution"
+          exit 1
+        fi
+        publisher_hash=$("${digest_command[@]}" "$REVIEW_PUBLISHER_PATH")
+        runtime_hash=$("${digest_command[@]}" "$REVIEW_RUNTIME_PATH")
+        if [ "${publisher_hash%% *}" != "$REVIEW_PUBLISHER_SHA256" ] || [ "${runtime_hash%% *}" != "$REVIEW_RUNTIME_SHA256" ]; then
+          echo "Review publisher or runtime changed during execution; refusing to publish"
+          exit 1
+        fi
+        /usr/bin/env -i \
+          DROID_EXEC_RUN_TYPE="${DROID_EXEC_RUN_TYPE:-}" \
+          PATH=/usr/bin:/bin \
+          GITHUB_OUTPUT="${GITHUB_OUTPUT:-}" GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" GITHUB_EVENT_PATH="${GITHUB_EVENT_PATH:-}" \
+          RUNNER_TEMP="${RUNNER_TEMP:-}" \
+          GITHUB_ACTOR="${GITHUB_ACTOR:-}" \
+          GITHUB_EVENT_NAME="${GITHUB_EVENT_NAME:-}" \
+          GITHUB_RUN_ID="${GITHUB_RUN_ID:-}" \
+          GITHUB_RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-}" \
+          GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-}" \
+          GITHUB_SERVER_URL="${GITHUB_SERVER_URL:-}" \
+          GITHUB_API_URL="${GITHUB_API_URL:-}" \
+          REVIEW_RUNTIME_SHA256="${REVIEW_RUNTIME_SHA256:-}" \
+          REVIEW_RUNTIME_PATH="${REVIEW_RUNTIME_PATH:-}" \
+          REVIEW_PUBLISHER_SHA256="${REVIEW_PUBLISHER_SHA256:-}" \
+          REVIEW_PUBLISHER_PATH="${REVIEW_PUBLISHER_PATH:-}" \
+          REVIEW_SKIPPED="${REVIEW_SKIPPED:-}" \
+          REVIEW_POSTED="${REVIEW_POSTED:-}" \
+          REVIEW_AUTOMATIC="${REVIEW_AUTOMATIC:-}" \
+          REVIEW_SECURITY_ONLY="${REVIEW_SECURITY_ONLY:-}" \
+          REVIEW_INCREMENTAL_BASE_SHA="${REVIEW_INCREMENTAL_BASE_SHA:-}" \
+          REVIEW_CONFIG_JSON="${REVIEW_CONFIG_JSON:-}" \
+          REVIEW_CHECK_NAME="${REVIEW_CHECK_NAME:-}" \
+          REVIEW_REACTION_KIND="${REVIEW_REACTION_KIND:-}" \
+          REVIEW_REACTION_TARGET="${REVIEW_REACTION_TARGET:-}" \
+          REVIEW_REACTION_ID="${REVIEW_REACTION_ID:-}" \
+          REVIEW_STARTED_AT="${REVIEW_STARTED_AT:-}" \
+          REVIEW_CHECK_ID="${REVIEW_CHECK_ID:-}" \
+          REVIEW_COMMENT_ID="${REVIEW_COMMENT_ID:-}" \
+          REVIEW_BASE_SHA="${REVIEW_BASE_SHA:-}" \
+          REPO_OWNER="${REPO_OWNER:-}" \
+          REPO_NAME="${REPO_NAME:-}" \
+          PR_NUMBER="${PR_NUMBER:-}" \
+          REVIEW_HEAD_SHA="${REVIEW_HEAD_SHA:-}" \
+          GITHUB_TOKEN="${GITHUB_TOKEN:-}" \
+          WORKFLOW_GITHUB_TOKEN="${WORKFLOW_GITHUB_TOKEN:-}" \
+          REVIEW_PHASE="${REVIEW_PHASE:-}" \
+          DROID_SUCCESS="${DROID_SUCCESS:-}" \
+          DROID_ERROR_MESSAGE="${DROID_ERROR_MESSAGE:-}" \
+          DROID_ERROR_CODE="${DROID_ERROR_CODE:-}" \
+          DROID_VALIDATOR_ERROR_MESSAGE="${DROID_VALIDATOR_ERROR_MESSAGE:-}" \
+          DROID_VALIDATOR_ERROR_CODE="${DROID_VALIDATOR_ERROR_CODE:-}" \
+          DROID_POST_ERROR_MESSAGE="${DROID_POST_ERROR_MESSAGE:-}" \
+          DROID_POST_ERROR_CODE="${DROID_POST_ERROR_CODE:-}" \
+          PREPARE_ERROR="${PREPARE_ERROR:-}" \
+          PREPARE_ERROR_CODE="${PREPARE_ERROR_CODE:-}" \
+          "$REVIEW_RUNTIME_PATH" --config=/dev/null --env-file=/dev/null run "$REVIEW_PUBLISHER_PATH"
+      env:
+        DROID_EXEC_RUN_TYPE: ${{ steps.prepare.outputs.droid_exec_run_type }}
+        RUNNER_TEMP: ${{ runner.temp }}
+        GITHUB_ACTOR: ${{ github.actor }}
+        GITHUB_EVENT_NAME: ${{ github.event_name }}
+        GITHUB_RUN_ID: ${{ github.run_id }}
+        GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        GITHUB_SERVER_URL: ${{ github.server_url }}
+        GITHUB_API_URL: ${{ github.api_url }}
+        REVIEW_RUNTIME_SHA256: ${{ steps.prepare.outputs.review_runtime_sha256 }}
+        REVIEW_RUNTIME_PATH: ${{ steps.prepare.outputs.review_runtime_path }}
+        REVIEW_PUBLISHER_SHA256: ${{ steps.prepare.outputs.review_lifecycle_publisher_sha256 }}
+        REVIEW_PUBLISHER_PATH: ${{ steps.prepare.outputs.review_lifecycle_publisher_path }}
+        REVIEW_SKIPPED: ${{ steps.prepare.outputs.review_skipped }}
+        REVIEW_POSTED: ${{ steps.post_review.outputs.review_posted }}
+        REVIEW_AUTOMATIC: ${{ steps.prepare.outputs.review_automatic }}
+        REVIEW_SECURITY_ONLY: ${{ steps.prepare.outputs.review_security_only }}
+        REVIEW_INCREMENTAL_BASE_SHA: ${{ steps.prepare.outputs.review_incremental_base_sha }}
+        REVIEW_CONFIG_JSON: ${{ steps.prepare.outputs.review_config_json }}
+        REVIEW_CHECK_NAME: ${{ inputs.review_check_name }}
+        LD_AUDIT: ""
+        LD_LIBRARY_PATH: ""
+        LD_PRELOAD: ""
+        NODE_PATH: ""
+        BUN_OPTIONS: ""
+        NODE_OPTIONS: ""
+        ENV: ""
+        BASH_ENV: ""
+        REVIEW_REACTION_KIND: ${{ steps.prepare.outputs.review_reaction_kind }}
+        REVIEW_REACTION_TARGET: ${{ steps.prepare.outputs.review_reaction_target }}
+        REVIEW_REACTION_ID: ${{ steps.prepare.outputs.review_reaction_id }}
+        REVIEW_STARTED_AT: ${{ steps.prepare.outputs.review_started_at }}
+        REVIEW_CHECK_ID: ${{ steps.prepare.outputs.review_check_id }}
+        REVIEW_COMMENT_ID: ${{ steps.prepare.outputs.review_comment_id }}
+        REVIEW_BASE_SHA: ${{ steps.prepare.outputs.review_base_sha }}
+        REPO_OWNER: ${{ steps.prepare.outputs.repo_owner }}
+        REPO_NAME: ${{ steps.prepare.outputs.repo_name }}
+        PR_NUMBER: ${{ steps.prepare.outputs.pr_number }}
+        REVIEW_HEAD_SHA: ${{ steps.prepare.outputs.review_head_sha }}
+        GITHUB_TOKEN: ${{ steps.prepare.outputs.github_token }}
+        WORKFLOW_GITHUB_TOKEN: ${{ github.token }}
+        REVIEW_PHASE: finalize
+        DROID_SUCCESS: ${{ steps.droid.outputs.conclusion == 'success' && ((steps.review_cli.outputs.review_single_pass == 'true' && steps.post_review.outputs.conclusion == 'success') || (steps.review_cli.outputs.review_single_pass != 'true' && (steps.prepare_validator.outputs.validator_should_run == 'false' || (steps.droid_validator.outputs.conclusion == 'success' && steps.post_review.outputs.conclusion == 'success')))) }}
+        DROID_ERROR_MESSAGE: ${{ steps.droid.outputs.error_message || '' }}
+        DROID_ERROR_CODE: ${{ steps.droid.outputs.error_code || '' }}
+        DROID_VALIDATOR_ERROR_MESSAGE: ${{ steps.droid_validator.outputs.error_message || '' }}
+        DROID_VALIDATOR_ERROR_CODE: ${{ steps.droid_validator.outputs.error_code || '' }}
+        DROID_POST_ERROR_MESSAGE: ${{ steps.post_review.outputs.error_message || '' }}
+        DROID_POST_ERROR_CODE: ${{ steps.post_review.outputs.error_code || '' }}
+        PREPARE_ERROR: ${{ steps.prepare.outputs.prepare_error || '' }}
+        PREPARE_ERROR_CODE: ${{ steps.prepare.outputs.prepare_error_code || '' }}
+
+    # Workflow artifacts are public on public repositories, so only a redacted
+    # copy of selected files is ever staged, and only when asked for.
+    - name: Collect debug files
+      id: collect_debug
+      if: always() && inputs.upload_debug_artifacts == 'true' && steps.prepare.outputs.contains_trigger == 'true' && steps.prepare.outputs.steward_skipped != 'true'
+      continue-on-error: true
+      shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
+      run: |
+        set -euo pipefail
+        for path in "${TRUSTED_TAIL_PATH:-}" "${TRUSTED_RUNTIME_PATH:-}"; do
+          case "$path" in /*) ;; *) echo "::warning::Trusted debug collector is unavailable; refusing a mutable fallback"; exit 1 ;; esac
+          if [ ! -f "$path" ] || [ -L "$path" ]; then
+            echo "::warning::Refusing a missing or symlinked debug executable"
+            exit 1
+          fi
+        done
+        if [[ ! "${TRUSTED_TAIL_SHA256:-}" =~ ^[a-f0-9]{64}$ ]] || [[ ! "${TRUSTED_RUNTIME_SHA256:-}" =~ ^[a-f0-9]{64}$ ]]; then
+          echo "::warning::Missing trusted debug executable digest"
+          exit 1
+        fi
+        if [ -x /usr/bin/sha256sum ]; then
+          digest_command=(/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/sha256sum --)
+        elif [ -x /usr/bin/shasum ]; then
+          digest_command=(/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/shasum -a256 --)
+        else
+          echo "No trusted SHA-256 verifier is available; refusing execution"
+          exit 1
+        fi
+        publisher_hash=$("${digest_command[@]}" "$TRUSTED_TAIL_PATH")
+        runtime_hash=$("${digest_command[@]}" "$TRUSTED_RUNTIME_PATH")
+        if [ "${publisher_hash%% *}" != "$TRUSTED_TAIL_SHA256" ] || [ "${runtime_hash%% *}" != "$TRUSTED_RUNTIME_SHA256" ]; then
+          echo "::warning::Debug collector or runtime changed; refusing to collect"
+          exit 1
+        fi
+        /usr/bin/env -i \
+          PATH=/usr/bin:/bin HOME="${HOME:-}" RUNNER_TEMP="${RUNNER_TEMP:-}" DEBUG_ARTIFACTS_DIR="${DEBUG_ARTIFACTS_DIR:-}" \
+          GITHUB_TOKEN="${GITHUB_TOKEN:-}" GH_TOKEN="${GH_TOKEN:-}" \
+          OVERRIDE_GITHUB_TOKEN="${OVERRIDE_GITHUB_TOKEN:-}" DEFAULT_WORKFLOW_TOKEN="${DEFAULT_WORKFLOW_TOKEN:-}" \
+          WORKFLOW_GITHUB_TOKEN="${WORKFLOW_GITHUB_TOKEN:-}" FACTORY_API_KEY="${FACTORY_API_KEY:-}" \
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN="${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ACTIONS_RUNTIME_TOKEN="${ACTIONS_RUNTIME_TOKEN:-}" \
+          "$TRUSTED_RUNTIME_PATH" --config=/dev/null --env-file=/dev/null run "$TRUSTED_TAIL_PATH"
+      env:
+        TRUSTED_TAIL_PATH: ${{ steps.prepare.outputs.review_debug_publisher_path }}
+        TRUSTED_TAIL_SHA256: ${{ steps.prepare.outputs.review_debug_publisher_sha256 }}
+        TRUSTED_RUNTIME_PATH: ${{ steps.prepare.outputs.review_runtime_path }}
+        TRUSTED_RUNTIME_SHA256: ${{ steps.prepare.outputs.review_runtime_sha256 }}
+        HOME: ${{ steps.review_cli.outputs.review_home }}
+        RUNNER_TEMP: ${{ runner.temp }}
+        WORKFLOW_GITHUB_TOKEN: ${{ github.token }}
+        LD_AUDIT: ""
+        LD_LIBRARY_PATH: ""
+        LD_PRELOAD: ""
+        NODE_PATH: ""
+        BUN_OPTIONS: ""
+        NODE_OPTIONS: ""
+        ENV: ""
+        BASH_ENV: ""
+        DEBUG_ARTIFACTS_DIR: ${{ runner.temp }}/droid-debug-artifacts
+        # Passed only so their values can be redacted from the staged files.
+        GITHUB_TOKEN: ${{ steps.prepare.outputs.github_token }}
+        OVERRIDE_GITHUB_TOKEN: ${{ inputs.github_token }}
+        DEFAULT_WORKFLOW_TOKEN: ${{ github.token }}
+        FACTORY_API_KEY: ${{ inputs.factory_api_key }}
 
     - name: Upload debug artifacts
-      if: always() && steps.prepare.outputs.contains_trigger == 'true' && steps.prepare.outputs.steward_skipped != 'true'
+      if: always() && steps.collect_debug.outcome == 'success'
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: droid-review-debug-${{ github.run_id }}
-        path: |
-          ${{ runner.temp }}/.factory/**
-          ${{ runner.temp }}/droid-prompts/**
+        path: ${{ runner.temp }}/droid-debug-artifacts/
         include-hidden-files: true
         if-no-files-found: ignore
         retention-days: 7
+
+    # Must stay the last step that is not part of autoapprove:
+    # everything above may still call GitHub with the token. A provided
+    # github_token belongs to the caller and is left alone.
+    - name: Revoke GitHub App token
+      if: always() && inputs.github_token == ''
+      continue-on-error: true
+      shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
+      run: |
+        set -euo pipefail
+        for path in "${TRUSTED_TAIL_PATH:-}" "${TRUSTED_RUNTIME_PATH:-}"; do
+          case "$path" in /*) ;; *) echo "::warning::Trusted token cleanup is unavailable; no mutable fallback will run"; exit 1 ;; esac
+          if [ ! -f "$path" ] || [ -L "$path" ]; then
+            echo "::warning::Refusing a missing or symlinked token cleanup executable"
+            exit 1
+          fi
+        done
+        if [[ ! "${TRUSTED_TAIL_SHA256:-}" =~ ^[a-f0-9]{64}$ ]] || [[ ! "${TRUSTED_RUNTIME_SHA256:-}" =~ ^[a-f0-9]{64}$ ]]; then
+          echo "::warning::Missing trusted token cleanup executable digest"
+          exit 1
+        fi
+        if [ -x /usr/bin/sha256sum ]; then
+          digest_command=(/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/sha256sum --)
+        elif [ -x /usr/bin/shasum ]; then
+          digest_command=(/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/shasum -a256 --)
+        else
+          echo "No trusted SHA-256 verifier is available; refusing execution"
+          exit 1
+        fi
+        publisher_hash=$("${digest_command[@]}" "$TRUSTED_TAIL_PATH")
+        runtime_hash=$("${digest_command[@]}" "$TRUSTED_RUNTIME_PATH")
+        if [ "${publisher_hash%% *}" != "$TRUSTED_TAIL_SHA256" ] || [ "${runtime_hash%% *}" != "$TRUSTED_RUNTIME_SHA256" ]; then
+          echo "::warning::Token cleanup publisher or runtime changed; refusing to execute"
+          exit 1
+        fi
+        /usr/bin/env -i \
+          PATH=/usr/bin:/bin \
+          GITHUB_TOKEN="${GITHUB_TOKEN:-}" OVERRIDE_GITHUB_TOKEN="${OVERRIDE_GITHUB_TOKEN:-}" GITHUB_API_URL="${GITHUB_API_URL:-}" \
+          "$TRUSTED_RUNTIME_PATH" --config=/dev/null --env-file=/dev/null run "$TRUSTED_TAIL_PATH"
+      env:
+        TRUSTED_TAIL_PATH: ${{ steps.prepare.outputs.review_revoke_publisher_path }}
+        TRUSTED_TAIL_SHA256: ${{ steps.prepare.outputs.review_revoke_publisher_sha256 }}
+        TRUSTED_RUNTIME_PATH: ${{ steps.prepare.outputs.review_runtime_path }}
+        TRUSTED_RUNTIME_SHA256: ${{ steps.prepare.outputs.review_runtime_sha256 }}
+        GITHUB_API_URL: ${{ github.api_url }}
+        LD_AUDIT: ""
+        LD_LIBRARY_PATH: ""
+        LD_PRELOAD: ""
+        NODE_PATH: ""
+        BUN_OPTIONS: ""
+        NODE_OPTIONS: ""
+        ENV: ""
+        BASH_ENV: ""
+        GITHUB_TOKEN: ${{ steps.prepare.outputs.github_token }}
+        OVERRIDE_GITHUB_TOKEN: ${{ inputs.github_token }}
+
+    # PR autoapprove, when prepare's run plan asks for one
+    # (steps.prepare.outputs.run_autoapprove). These steps are the last of the
+    # action so the review's App token is already revoked, and they run after a
+    # failed review too: Factory is told how the steps above ended
+    # (github.action_status) and holds the assessment instead of leaving an
+    # approval of an older commit standing. A cancelled run leaves the pull
+    # request to the run that replaced it.
+    #
+    # The review's model session has run with the pull request checked out by
+    # now, so none of these steps trusts the action's checkout or PATH. Each
+    # script runs from a copy the prepare step bundled before the review
+    # started, with the Bun that bundled it, after checking that neither file
+    # changed. A run whose prepare step froze nothing assesses nothing.
+    - name: Ask Factory whether to autoapprove
+      id: autoapprove_begin
+      if: ${{ !cancelled() && steps.prepare.outputs.run_autoapprove == 'true' }}
+      shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
+      run: |
+        set -euo pipefail
+        refuse() { echo "::error::Autoapprove begin: $1"; exit 1; }
+        if [ -x /usr/bin/sha256sum ]; then digest=(/usr/bin/sha256sum --)
+        elif [ -x /usr/bin/shasum ]; then digest=(/usr/bin/shasum -a256 --)
+        else refuse "no trusted SHA-256 verifier is available; refusing to execute"; fi
+        for pair in "${TRUSTED_TAIL_PATH:-}=${TRUSTED_TAIL_SHA256:-}" "${TRUSTED_RUNTIME_PATH:-}=${TRUSTED_RUNTIME_SHA256:-}"; do
+          path=${pair%=*} expected=${pair##*=}
+          case "$path" in /*) ;; *) refuse "the frozen script or runtime is unavailable; no mutable fallback will run" ;; esac
+          [ -f "$path" ] && [ ! -L "$path" ] || refuse "the frozen script or runtime is missing or a symlink; refusing to execute"
+          [[ "$expected" =~ ^[a-f0-9]{64}$ ]] || refuse "the frozen script or runtime has no digest; refusing to execute"
+          actual=$(/usr/bin/env -i PATH=/usr/bin:/bin "${digest[@]}" "$path")
+          [ "${actual%% *}" = "$expected" ] || refuse "the script or runtime changed; refusing to execute"
+        done
+        /usr/bin/env -i \
+          PATH=/usr/bin:/bin \
+          FACTORY_API_KEY="${FACTORY_API_KEY:-}" AUTOAPPROVE_API_BASE_URL="${AUTOAPPROVE_API_BASE_URL:-}" \
+          AUTOAPPROVE_PR_NUMBER="${AUTOAPPROVE_PR_NUMBER:-}" AUTOAPPROVE_REVIEW_OUTCOME="${AUTOAPPROVE_REVIEW_OUTCOME:-}" \
+          AUTOAPPROVE_PREPARE_FAILED="${AUTOAPPROVE_PREPARE_FAILED:-}" \
+          AUTOAPPROVE_DRY_RUN="${AUTOAPPROVE_DRY_RUN:-}" \
+          AUTOAPPROVE_MANUAL="${AUTOAPPROVE_MANUAL:-}" \
+          AUTOAPPROVE_REVIEW_BASE_SHA="${AUTOAPPROVE_REVIEW_BASE_SHA:-}" AUTOAPPROVE_REVIEW_HAS_RULES="${AUTOAPPROVE_REVIEW_HAS_RULES:-}" \
+          AUTOAPPROVE_PLAN_PATH="${AUTOAPPROVE_PLAN_PATH:-}" AUTOAPPROVE_RESULT_PATH="${AUTOAPPROVE_RESULT_PATH:-}" \
+          TRUSTED_TAIL_PREFROZEN=true \
+          GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-}" GITHUB_EVENT_PATH="${GITHUB_EVENT_PATH:-}" \
+          GITHUB_ACTOR="${GITHUB_ACTOR:-}" GITHUB_TOKEN="${GITHUB_TOKEN:-}" GITHUB_API_URL="${GITHUB_API_URL:-}" \
+          GITHUB_EVENT_NAME="${GITHUB_EVENT_NAME:-}" GITHUB_RUN_ID="${GITHUB_RUN_ID:-}" \
+          GITHUB_RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-}" RUNNER_TEMP="${RUNNER_TEMP:-}" \
+          ACTIONS_ID_TOKEN_REQUEST_URL="${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ACTIONS_ID_TOKEN_REQUEST_TOKEN="${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" \
+          GITHUB_OUTPUT="${GITHUB_OUTPUT:-}" \
+          "$TRUSTED_RUNTIME_PATH" --config=/dev/null --env-file=/dev/null run "$TRUSTED_TAIL_PATH"
+      env:
+        TRUSTED_TAIL_PATH: ${{ steps.prepare.outputs.review_autoapprove_begin_publisher_path }}
+        TRUSTED_TAIL_SHA256: ${{ steps.prepare.outputs.review_autoapprove_begin_publisher_sha256 }}
+        TRUSTED_RUNTIME_PATH: ${{ steps.prepare.outputs.review_runtime_path }}
+        TRUSTED_RUNTIME_SHA256: ${{ steps.prepare.outputs.review_runtime_sha256 }}
+        LD_AUDIT: ""
+        LD_LIBRARY_PATH: ""
+        LD_PRELOAD: ""
+        NODE_PATH: ""
+        BUN_OPTIONS: ""
+        NODE_OPTIONS: ""
+        ENV: ""
+        BASH_ENV: ""
+        FACTORY_API_KEY: ${{ inputs.autoapprove_factory_api_key || inputs.factory_api_key }}
+        AUTOAPPROVE_API_BASE_URL: ${{ inputs.autoapprove_api_base_url }}
+        GITHUB_TOKEN: ${{ github.event_name == 'issue_comment' && github.token || '' }}
+        # A comment on a pull request is an issue_comment event, which names
+        # the pull request as an issue.
+        AUTOAPPROVE_PR_NUMBER: ${{ inputs.autoapprove_pr_number || (github.event.issue.pull_request && github.event.issue.number) || '' }}
+        AUTOAPPROVE_PREPARE_FAILED: ${{ steps.prepare.outputs.prepare_failed == 'true' || steps.prepare.outcome == 'failure' }}
+        # How the steps above ended. `skipped` when they reviewed nothing:
+        # the plan turned the review off, nothing triggered it, or review
+        # preparation skipped it (a draft, or an event not in
+        # review_auto_triggers). Any failure is still `failure`.
+        AUTOAPPROVE_REVIEW_OUTCOME: ${{ (steps.prepare.outputs.run_review == 'off' || steps.prepare.outputs.contains_trigger != 'true' || steps.prepare.outputs.steward_skipped == 'true') && github.action_status == 'success' && 'skipped' || github.action_status }}
+        AUTOAPPROVE_DRY_RUN: ${{ inputs.autoapprove_dry_run }}
+        AUTOAPPROVE_MANUAL: ${{ steps.prepare.outputs.autoapprove_manual == 'true' && 'true' || inputs.autoapprove_manual }}
+        # What the prepare step read of .factory/review.yaml, before the
+        # review ran: Factory reads the rules at the same commit, and reads
+        # nothing when the file has none.
+        AUTOAPPROVE_REVIEW_BASE_SHA: ${{ steps.prepare.outputs.review_base_sha }}
+        AUTOAPPROVE_REVIEW_HAS_RULES: ${{ steps.prepare.outputs.review_has_rules }}
+        AUTOAPPROVE_PLAN_PATH: ${{ runner.temp }}/pr-risk/plan.json
+        AUTOAPPROVE_RESULT_PATH: ${{ runner.temp }}/pr-risk/result.json
+        RUNNER_TEMP: ${{ runner.temp }}
+
+    # Installed again into a fresh temp directory even when the review
+    # installed one: the judge must not start from an executable or PATH
+    # directory the review's session could have replaced, and this step must
+    # never run with OIDC credentials or mutable PATH entries.
+    - name: Install Droid CLI for the autoapprove judge
+      id: autoapprove_droid
+      if: ${{ !cancelled() && steps.autoapprove_begin.outputs.action == 'judge' }}
+      # A failure here does not fail the job: the assess step starts no judge
+      # without this install, and the settle step reports that.
+      continue-on-error: true
+      shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
+      run: |
+        set -euo pipefail
+        unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_RUNTIME_TOKEN GITHUB_ENV GITHUB_PATH
+        export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+        if [ -x /usr/bin/sha256sum ]; then digest=(/usr/bin/sha256sum --)
+        elif [ -x /usr/bin/shasum ]; then digest=(/usr/bin/shasum -a256 --)
+        else echo "::error::Autoapprove Droid install: no trusted SHA-256 verifier is available"; exit 1; fi
+        tmp_base="${RUNNER_TEMP:-/tmp}"
+        tmp_base="${tmp_base%/}"
+        install_home=$(/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin mktemp -d "${tmp_base:-/tmp}/autoapprove-droid-XXXXXX")
+        /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME="$install_home" TMPDIR="$install_home" \
+          /usr/bin/curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL https://app.factory.ai/cli \
+          | /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME="$install_home" TMPDIR="$install_home" /bin/sh
+        droid_path="$install_home/.local/bin/droid"
+        [ -f "$droid_path" ] && [ ! -L "$droid_path" ] && [ -x "$droid_path" ] || { echo "::error::Autoapprove Droid install: installed binary is missing or a symlink"; exit 1; }
+        /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME="$install_home" TMPDIR="$install_home" "$droid_path" --version
+        droid_hash=$(/usr/bin/env -i PATH=/usr/bin:/bin "${digest[@]}" "$droid_path")
+        droid_sha256=${droid_hash%% *}
+        [[ "$droid_sha256" =~ ^[a-f0-9]{64}$ ]] || { echo "::error::Autoapprove Droid install: could not hash Droid executable"; exit 1; }
+        {
+          printf 'droid_path=%s\n' "$droid_path"
+          printf 'droid_sha256=%s\n' "$droid_sha256"
+        } >> "$GITHUB_OUTPUT"
+      env:
+        LD_AUDIT: ""
+        LD_LIBRARY_PATH: ""
+        LD_PRELOAD: ""
+        NODE_PATH: ""
+        BUN_OPTIONS: ""
+        NODE_OPTIONS: ""
+        ENV: ""
+        BASH_ENV: ""
+        RUNNER_TEMP: ${{ runner.temp }}
+
+    # `gh` is how the judge reads the pull request on GitHub and ripgrep backs
+    # its Grep tool. GitHub-hosted images ship both; a judge without them
+    # still runs, so a failed install is a warning.
+    - name: Install judge tools
+      if: ${{ !cancelled() && steps.autoapprove_begin.outputs.action == 'judge' }}
+      shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
+      run: |
+        set -euo pipefail
+        unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_RUNTIME_TOKEN GITHUB_ENV GITHUB_PATH
+        export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+        check_path="$PATH"
+        if [ "${RUNNER_OS:-}" = "macOS" ]; then
+          check_path="$PATH:/opt/homebrew/bin:/usr/local/bin"
+        fi
+        missing=()
+        PATH="$check_path" command -v gh > /dev/null 2>&1 || missing+=(gh)
+        PATH="$check_path" command -v rg > /dev/null 2>&1 || missing+=(ripgrep)
+        if [ "${#missing[@]}" -eq 0 ]; then
+          exit 0
+        fi
+        if [ "${RUNNER_OS:-}" != "Linux" ] || [ ! -x /usr/bin/apt-get ]; then
+          echo "::warning::Not installed on this runner: ${missing[*]}. The judge runs without them."
+          exit 0
+        fi
+        apt_prefix=()
+        if [ "$(/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/bin/id -u)" != "0" ]; then
+          if [ ! -x /usr/bin/sudo ]; then
+            echo "::warning::Could not install ${missing[*]}. The judge runs without them."
+            exit 0
+          fi
+          apt_prefix=(/usr/bin/sudo)
+        fi
+        if ! {
+          /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin ${apt_prefix[@]+"${apt_prefix[@]}"} /usr/bin/apt-get update -qq &&
+          /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin ${apt_prefix[@]+"${apt_prefix[@]}"} /usr/bin/apt-get install -y -qq "${missing[@]}"
+        }; then
+          echo "::warning::Could not install ${missing[*]}. The judge runs without them."
+        fi
+      env:
+        LD_AUDIT: ""
+        LD_LIBRARY_PATH: ""
+        LD_PRELOAD: ""
+        NODE_PATH: ""
+        BUN_OPTIONS: ""
+        NODE_OPTIONS: ""
+        ENV: ""
+        BASH_ENV: ""
+        RUNNER_OS: ${{ runner.os }}
+
+    # The judge session's GitHub credential: read-only, so `gh` can read the
+    # pull request, its checks and its linked issues, and nothing can be
+    # written with it. The job's workflow token is never used in its place:
+    # it may write, and the judge runs pull request code. A frozen script or runtime that fails its
+    # check fails the step; a token that cannot be minted is a warning, and
+    # the assess and settle steps report it.
+    - name: Mint judge read token
+      id: autoapprove_token
+      if: ${{ !cancelled() && steps.autoapprove_begin.outputs.action == 'judge' }}
+      shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
+      run: |
+        set -euo pipefail
+        refuse() { echo "::error::Token: $1"; exit 1; }
+        if [ -x /usr/bin/sha256sum ]; then digest=(/usr/bin/sha256sum --)
+        elif [ -x /usr/bin/shasum ]; then digest=(/usr/bin/shasum -a256 --)
+        else refuse "no trusted SHA-256 verifier is available; refusing to execute"; fi
+        for pair in "${TRUSTED_TAIL_PATH:-}=${TRUSTED_TAIL_SHA256:-}" "${TRUSTED_RUNTIME_PATH:-}=${TRUSTED_RUNTIME_SHA256:-}"; do
+          path=${pair%=*} expected=${pair##*=}
+          case "$path" in /*) ;; *) refuse "the frozen script or runtime is unavailable; no mutable fallback will run" ;; esac
+          [ -f "$path" ] && [ ! -L "$path" ] || refuse "the frozen script or runtime is missing or a symlink; refusing to execute"
+          [[ "$expected" =~ ^[a-f0-9]{64}$ ]] || refuse "the frozen script or runtime has no digest; refusing to execute"
+          actual=$(/usr/bin/env -i PATH=/usr/bin:/bin "${digest[@]}" "$path")
+          [ "${actual%% *}" = "$expected" ] || refuse "the script or runtime changed; refusing to execute"
+        done
+        /usr/bin/env -i \
+          PATH=/usr/bin:/bin \
+          APP_TOKEN_PERMISSIONS="${APP_TOKEN_PERMISSIONS:-}" TRUSTED_TAIL_PREFROZEN=true \
+          ACTIONS_ID_TOKEN_REQUEST_URL="${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ACTIONS_ID_TOKEN_REQUEST_TOKEN="${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" \
+          GITHUB_API_URL="${GITHUB_API_URL:-}" GITHUB_OUTPUT="${GITHUB_OUTPUT:-}" \
+          "$TRUSTED_RUNTIME_PATH" --config=/dev/null --env-file=/dev/null run "$TRUSTED_TAIL_PATH" \
+          || echo "::warning title=Autoapprove: no read token::The judge's read-only GitHub token could not be minted."
+      env:
+        TRUSTED_TAIL_PATH: ${{ steps.prepare.outputs.review_autoapprove_token_publisher_path }}
+        TRUSTED_TAIL_SHA256: ${{ steps.prepare.outputs.review_autoapprove_token_publisher_sha256 }}
+        TRUSTED_RUNTIME_PATH: ${{ steps.prepare.outputs.review_runtime_path }}
+        TRUSTED_RUNTIME_SHA256: ${{ steps.prepare.outputs.review_runtime_sha256 }}
+        GITHUB_API_URL: ${{ github.api_url }}
+        LD_AUDIT: ""
+        LD_LIBRARY_PATH: ""
+        LD_PRELOAD: ""
+        NODE_PATH: ""
+        BUN_OPTIONS: ""
+        NODE_OPTIONS: ""
+        ENV: ""
+        BASH_ENV: ""
+        APP_TOKEN_PERMISSIONS: '{"contents":"read","pull_requests":"read","issues":"read","checks":"read","statuses":"read"}'
+
+    # The judge runs pull request code. This step therefore drops the OIDC
+    # request credentials (which could mint a token that writes) before
+    # anything else starts, and the judge session's own environment is an
+    # allow-list. It runs even when an earlier step failed, and always leaves
+    # a result, so the failure is reported instead of leaving the pull request
+    # looking unassessed.
+    - name: Assess PR for autoapprove
+      id: autoapprove_assess
+      if: ${{ !cancelled() && steps.autoapprove_begin.outputs.action == 'judge' }}
+      shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
+      run: |
+        set -euo pipefail
+        refuse() { echo "::error::Assess: $1"; exit 1; }
+        droid_unavailable() {
+          echo "::warning::Assess: $1"
+          export AUTOAPPROVE_DROID_INSTALL_OUTCOME="integrity_failed"
+          export DROID_BIN=""
+        }
+        if [ -x /usr/bin/sha256sum ]; then digest=(/usr/bin/sha256sum --)
+        elif [ -x /usr/bin/shasum ]; then digest=(/usr/bin/shasum -a256 --)
+        else refuse "no trusted SHA-256 verifier is available; refusing to execute"; fi
+        for pair in "${TRUSTED_TAIL_PATH:-}=${TRUSTED_TAIL_SHA256:-}" "${TRUSTED_RUNTIME_PATH:-}=${TRUSTED_RUNTIME_SHA256:-}"; do
+          path=${pair%=*} expected=${pair##*=}
+          case "$path" in /*) ;; *) refuse "the frozen script or runtime is unavailable; no mutable fallback will run" ;; esac
+          [ -f "$path" ] && [ ! -L "$path" ] || refuse "the frozen script or runtime is missing or a symlink; refusing to execute"
+          [[ "$expected" =~ ^[a-f0-9]{64}$ ]] || refuse "the frozen script or runtime has no digest; refusing to execute"
+          actual=$(/usr/bin/env -i PATH=/usr/bin:/bin "${digest[@]}" "$path")
+          [ "${actual%% *}" = "$expected" ] || refuse "the script or runtime changed; refusing to execute"
+        done
+        if [ "${AUTOAPPROVE_DROID_INSTALL_OUTCOME:-}" = "success" ]; then
+          case "${DROID_BIN:-}" in
+            /*)
+              if [ ! -f "$DROID_BIN" ] || [ -L "$DROID_BIN" ]; then
+                droid_unavailable "the installed Droid CLI is missing or a symlink; refusing to execute"
+              elif [[ ! "${DROID_BIN_SHA256:-}" =~ ^[a-f0-9]{64}$ ]]; then
+                droid_unavailable "the installed Droid CLI has no digest; refusing to execute"
+              elif ! actual=$(/usr/bin/env -i PATH=/usr/bin:/bin "${digest[@]}" "$DROID_BIN" 2>/dev/null) || [ "${actual%% *}" != "$DROID_BIN_SHA256" ]; then
+                droid_unavailable "the installed Droid CLI changed; refusing to execute"
+              fi
+              ;;
+            *)
+              droid_unavailable "the installed Droid CLI path is missing or non-absolute; refusing to execute"
+              ;;
+          esac
+        fi
+        trusted_path="/usr/sbin:/usr/bin:/sbin:/bin"
+        if [ "${RUNNER_OS:-}" = "macOS" ]; then
+          trusted_path="$trusted_path:/opt/homebrew/bin:/usr/local/bin"
+        elif [ -d /usr/local/bin ]; then
+          trusted_path="$trusted_path:/usr/local/bin"
+        fi
+        exec /usr/bin/env -i \
+          PATH="$trusted_path" \
+          GITHUB_API_URL="${GITHUB_API_URL:-}" GITHUB_SERVER_URL="${GITHUB_SERVER_URL:-}" \
+          FACTORY_API_KEY="${FACTORY_API_KEY:-}" GH_TOKEN="${GH_TOKEN:-}" \
+          AUTOAPPROVE_DROID_INSTALL_OUTCOME="${AUTOAPPROVE_DROID_INSTALL_OUTCOME:-}" DROID_BIN="${DROID_BIN:-}" \
+          AUTOAPPROVE_JUDGE_API_BASE_URL="${AUTOAPPROVE_JUDGE_API_BASE_URL:-}" \
+          AUTOAPPROVE_PLAN_PATH="${AUTOAPPROVE_PLAN_PATH:-}" AUTOAPPROVE_RESULT_PATH="${AUTOAPPROVE_RESULT_PATH:-}" \
+          "$TRUSTED_RUNTIME_PATH" --config=/dev/null --env-file=/dev/null run "$TRUSTED_TAIL_PATH"
+      env:
+        TRUSTED_TAIL_PATH: ${{ steps.prepare.outputs.review_autoapprove_assess_publisher_path }}
+        TRUSTED_TAIL_SHA256: ${{ steps.prepare.outputs.review_autoapprove_assess_publisher_sha256 }}
+        TRUSTED_RUNTIME_PATH: ${{ steps.prepare.outputs.review_runtime_path }}
+        TRUSTED_RUNTIME_SHA256: ${{ steps.prepare.outputs.review_runtime_sha256 }}
+        LD_AUDIT: ""
+        LD_LIBRARY_PATH: ""
+        LD_PRELOAD: ""
+        NODE_PATH: ""
+        BUN_OPTIONS: ""
+        NODE_OPTIONS: ""
+        ENV: ""
+        BASH_ENV: ""
+        RUNNER_OS: ${{ runner.os }}
+        GITHUB_API_URL: ${{ github.api_url }}
+        GITHUB_SERVER_URL: ${{ github.server_url }}
+        FACTORY_API_KEY: ${{ inputs.autoapprove_factory_api_key || inputs.factory_api_key }}
+        GH_TOKEN: ${{ steps.autoapprove_token.outputs.github_token }}
+        AUTOAPPROVE_DROID_INSTALL_OUTCOME: ${{ steps.autoapprove_droid.outcome }}
+        DROID_BIN: ${{ steps.autoapprove_droid.outputs.droid_path }}
+        DROID_BIN_SHA256: ${{ steps.autoapprove_droid.outputs.droid_sha256 }}
+        AUTOAPPROVE_JUDGE_API_BASE_URL: ${{ inputs.autoapprove_judge_api_base_url }}
+        AUTOAPPROVE_PLAN_PATH: ${{ runner.temp }}/pr-risk/plan.json
+        AUTOAPPROVE_RESULT_PATH: ${{ runner.temp }}/pr-risk/result.json
+    # The two steps below run in an environment holding only what is named
+    # here.
+
+    # Only the token minted above is revoked. The workflow token a dry run may
+    # have read with belongs to the job and is never passed here.
+    - name: Revoke judge read token
+      if: always() && steps.autoapprove_token.outputs.github_token != ''
+      continue-on-error: true
+      shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
+      run: |
+        set -euo pipefail
+        refuse() { echo "::warning::Token cleanup: $1"; exit 1; }
+        if [ -x /usr/bin/sha256sum ]; then digest=(/usr/bin/sha256sum --)
+        elif [ -x /usr/bin/shasum ]; then digest=(/usr/bin/shasum -a256 --)
+        else refuse "no trusted SHA-256 verifier is available; refusing to execute"; fi
+        for pair in "${TRUSTED_TAIL_PATH:-}=${TRUSTED_TAIL_SHA256:-}" "${TRUSTED_RUNTIME_PATH:-}=${TRUSTED_RUNTIME_SHA256:-}"; do
+          path=${pair%=*} expected=${pair##*=}
+          case "$path" in /*) ;; *) refuse "the frozen script or runtime is unavailable; no mutable fallback will run" ;; esac
+          [ -f "$path" ] && [ ! -L "$path" ] || refuse "the frozen script or runtime is missing or a symlink; refusing to execute"
+          [[ "$expected" =~ ^[a-f0-9]{64}$ ]] || refuse "the frozen script or runtime has no digest; refusing to execute"
+          actual=$(/usr/bin/env -i PATH=/usr/bin:/bin "${digest[@]}" "$path")
+          [ "${actual%% *}" = "$expected" ] || refuse "the script or runtime changed; refusing to execute"
+        done
+        /usr/bin/env -i \
+          PATH=/usr/bin:/bin \
+          GITHUB_TOKEN="${GITHUB_TOKEN:-}" GITHUB_API_URL="${GITHUB_API_URL:-}" \
+          "$TRUSTED_RUNTIME_PATH" --config=/dev/null --env-file=/dev/null run "$TRUSTED_TAIL_PATH"
+      env:
+        TRUSTED_TAIL_PATH: ${{ steps.prepare.outputs.review_revoke_publisher_path }}
+        TRUSTED_TAIL_SHA256: ${{ steps.prepare.outputs.review_revoke_publisher_sha256 }}
+        TRUSTED_RUNTIME_PATH: ${{ steps.prepare.outputs.review_runtime_path }}
+        TRUSTED_RUNTIME_SHA256: ${{ steps.prepare.outputs.review_runtime_sha256 }}
+        GITHUB_API_URL: ${{ github.api_url }}
+        LD_AUDIT: ""
+        LD_LIBRARY_PATH: ""
+        LD_PRELOAD: ""
+        NODE_PATH: ""
+        BUN_OPTIONS: ""
+        NODE_OPTIONS: ""
+        ENV: ""
+        BASH_ENV: ""
+        GITHUB_TOKEN: ${{ steps.autoapprove_token.outputs.github_token }}
+
+    # Runs when the run is cancelled too, so the head is never left showing
+    # an assessment that is still running. A cancelled run reports a failure
+    # whatever the judge left, and Factory publishes nothing for it once the
+    # pull request has moved on or a newer run holds the head. This is the
+    # one step after the judge that holds the OIDC request credentials, which
+    # it needs to prove to Factory which workflow is reporting.
+    - name: Report autoapprove result to Factory
+      id: autoapprove_settle
+      if: ${{ always() && steps.autoapprove_begin.outputs.action == 'judge' }}
+      shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
+      run: |
+        set -euo pipefail
+        refuse() { echo "::error::Settle: $1"; exit 1; }
+        if [ -x /usr/bin/sha256sum ]; then digest=(/usr/bin/sha256sum --)
+        elif [ -x /usr/bin/shasum ]; then digest=(/usr/bin/shasum -a256 --)
+        else refuse "no trusted SHA-256 verifier is available; refusing to execute"; fi
+        for pair in "${TRUSTED_TAIL_PATH:-}=${TRUSTED_TAIL_SHA256:-}" "${TRUSTED_RUNTIME_PATH:-}=${TRUSTED_RUNTIME_SHA256:-}"; do
+          path=${pair%=*} expected=${pair##*=}
+          case "$path" in /*) ;; *) refuse "the frozen script or runtime is unavailable; no mutable fallback will run" ;; esac
+          [ -f "$path" ] && [ ! -L "$path" ] || refuse "the frozen script or runtime is missing or a symlink; refusing to execute"
+          [[ "$expected" =~ ^[a-f0-9]{64}$ ]] || refuse "the frozen script or runtime has no digest; refusing to execute"
+          actual=$(/usr/bin/env -i PATH=/usr/bin:/bin "${digest[@]}" "$path")
+          [ "${actual%% *}" = "$expected" ] || refuse "the script or runtime changed; refusing to execute"
+        done
+        /usr/bin/env -i \
+          PATH=/usr/bin:/bin \
+          FACTORY_API_KEY="${FACTORY_API_KEY:-}" AUTOAPPROVE_API_BASE_URL="${AUTOAPPROVE_API_BASE_URL:-}" \
+          AUTOAPPROVE_PLAN_PATH="${AUTOAPPROVE_PLAN_PATH:-}" AUTOAPPROVE_RESULT_PATH="${AUTOAPPROVE_RESULT_PATH:-}" \
+          AUTOAPPROVE_LEASE_TOKEN="${AUTOAPPROVE_LEASE_TOKEN:-}" AUTOAPPROVE_JOB_STATUS="${AUTOAPPROVE_JOB_STATUS:-}" \
+          ACTIONS_ID_TOKEN_REQUEST_URL="${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ACTIONS_ID_TOKEN_REQUEST_TOKEN="${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" \
+          GITHUB_OUTPUT="${GITHUB_OUTPUT:-}" \
+          "$TRUSTED_RUNTIME_PATH" --config=/dev/null --env-file=/dev/null run "$TRUSTED_TAIL_PATH"
+      env:
+        TRUSTED_TAIL_PATH: ${{ steps.prepare.outputs.review_settle_publisher_path }}
+        TRUSTED_TAIL_SHA256: ${{ steps.prepare.outputs.review_settle_publisher_sha256 }}
+        TRUSTED_RUNTIME_PATH: ${{ steps.prepare.outputs.review_runtime_path }}
+        TRUSTED_RUNTIME_SHA256: ${{ steps.prepare.outputs.review_runtime_sha256 }}
+        LD_AUDIT: ""
+        LD_LIBRARY_PATH: ""
+        LD_PRELOAD: ""
+        NODE_PATH: ""
+        BUN_OPTIONS: ""
+        NODE_OPTIONS: ""
+        ENV: ""
+        BASH_ENV: ""
+        FACTORY_API_KEY: ${{ inputs.autoapprove_factory_api_key || inputs.factory_api_key }}
+        AUTOAPPROVE_API_BASE_URL: ${{ inputs.autoapprove_api_base_url }}
+        AUTOAPPROVE_PLAN_PATH: ${{ runner.temp }}/pr-risk/plan.json
+        AUTOAPPROVE_RESULT_PATH: ${{ runner.temp }}/pr-risk/result.json
+        AUTOAPPROVE_LEASE_TOKEN: ${{ steps.autoapprove_begin.outputs.lease_token }}
+        AUTOAPPROVE_JOB_STATUS: ${{ job.status }}
+
+    # Strictly non-fatal, local-only end-of-run summary. Runs from a copy
+    # frozen in prepare before any model session started, verifies SHA-256
+    # (warning and exiting 0 on refusal), holds zero secrets or OIDC tokens,
+    # makes zero HTTP calls, and writes structured metadata/IDs/scores to
+    # `${{ runner.temp }}/droid-run-output.json` (0600).
+    - name: Write local run summary
+      id: run_summary
+      if: always() && !cancelled() && steps.prepare.outputs.review_run_summary_publisher_path != ''
+      continue-on-error: true
+      shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
+      run: |
+        set -euo pipefail
+        refuse() { echo "::warning::Run summary: $1"; exit 0; }
+        if [ -x /usr/bin/sha256sum ]; then digest=(/usr/bin/sha256sum --)
+        elif [ -x /usr/bin/shasum ]; then digest=(/usr/bin/shasum -a256 --)
+        else refuse "no trusted SHA-256 verifier is available; refusing to execute"; fi
+        for pair in "${TRUSTED_TAIL_PATH:-}=${TRUSTED_TAIL_SHA256:-}" "${TRUSTED_RUNTIME_PATH:-}=${TRUSTED_RUNTIME_SHA256:-}"; do
+          path=${pair%=*} expected=${pair##*=}
+          case "$path" in /*) ;; *) refuse "the frozen script or runtime is unavailable; no mutable fallback will run" ;; esac
+          [ -f "$path" ] && [ ! -L "$path" ] || refuse "the frozen script or runtime is missing or a symlink; refusing to execute"
+          [[ "$expected" =~ ^[a-f0-9]{64}$ ]] || refuse "the frozen script or runtime has no digest; refusing to execute"
+          actual=$(/usr/bin/env -i PATH=/usr/bin:/bin "${digest[@]}" "$path")
+          [ "${actual%% *}" = "$expected" ] || refuse "the script or runtime changed; refusing to execute"
+        done
+        /usr/bin/env -i \
+          PATH=/usr/bin:/bin \
+          RUNNER_TEMP="${RUNNER_TEMP:-}" \
+          GITHUB_OUTPUT="${GITHUB_OUTPUT:-}" \
+          GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-}" \
+          GITHUB_EVENT_NAME="${GITHUB_EVENT_NAME:-}" \
+          GITHUB_EVENT_ACTION="${GITHUB_EVENT_ACTION:-}" \
+          GITHUB_RUN_ID="${GITHUB_RUN_ID:-}" \
+          GITHUB_RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-}" \
+          SUMMARY_PR_NUMBER="${SUMMARY_PR_NUMBER:-}" \
+          SUMMARY_HEAD_SHA="${SUMMARY_HEAD_SHA:-}" \
+          SUMMARY_BASE_SHA="${SUMMARY_BASE_SHA:-}" \
+          SUMMARY_RUN_INPUT="${SUMMARY_RUN_INPUT:-}" \
+          SUMMARY_RUN_CAPABILITIES="${SUMMARY_RUN_CAPABILITIES:-}" \
+          SUMMARY_AUTOMATIC_APPROVE="${SUMMARY_AUTOMATIC_APPROVE:-}" \
+          SUMMARY_AUTOAPPROVE_MANUAL="${SUMMARY_AUTOAPPROVE_MANUAL:-}" \
+          SUMMARY_RUN_REASON="${SUMMARY_RUN_REASON:-}" \
+          SUMMARY_RUN_CODE_REVIEW="${SUMMARY_RUN_CODE_REVIEW:-}" \
+          SUMMARY_REVIEW_HEAD_SHA="${SUMMARY_REVIEW_HEAD_SHA:-}" \
+          SUMMARY_REVIEW_BASE_SHA="${SUMMARY_REVIEW_BASE_SHA:-}" \
+          SUMMARY_REVIEW_SECURITY_ONLY="${SUMMARY_REVIEW_SECURITY_ONLY:-}" \
+          SUMMARY_REVIEW_INCREMENTAL_BASE_SHA="${SUMMARY_REVIEW_INCREMENTAL_BASE_SHA:-}" \
+          SUMMARY_REVIEW_SKIPPED="${SUMMARY_REVIEW_SKIPPED:-}" \
+          SUMMARY_REVIEW_POSTED="${SUMMARY_REVIEW_POSTED:-}" \
+          SUMMARY_REVIEW_CLI_VERSION="${SUMMARY_REVIEW_CLI_VERSION:-}" \
+          SUMMARY_PASS1_CONCLUSION="${SUMMARY_PASS1_CONCLUSION:-}" \
+          SUMMARY_PASS1_SESSION_ID="${SUMMARY_PASS1_SESSION_ID:-}" \
+          SUMMARY_VALIDATOR_CONCLUSION="${SUMMARY_VALIDATOR_CONCLUSION:-}" \
+          SUMMARY_VALIDATOR_SESSION_ID="${SUMMARY_VALIDATOR_SESSION_ID:-}" \
+          SUMMARY_AUTOAPPROVE_BEGIN_ACTION="${SUMMARY_AUTOAPPROVE_BEGIN_ACTION:-}" \
+          SUMMARY_AUTOAPPROVE_OUTCOME="${SUMMARY_AUTOAPPROVE_OUTCOME:-}" \
+          SUMMARY_AUTOAPPROVE_HEAD_SHA="${SUMMARY_AUTOAPPROVE_HEAD_SHA:-}" \
+          SUMMARY_AUTOAPPROVE_BASE_SHA="${SUMMARY_AUTOAPPROVE_BASE_SHA:-}" \
+          SUMMARY_AUTOAPPROVE_DRY_RUN="${SUMMARY_AUTOAPPROVE_DRY_RUN:-}" \
+          AUTOAPPROVE_RESULT_PATH="${AUTOAPPROVE_RESULT_PATH:-}" \
+          "$TRUSTED_RUNTIME_PATH" --config=/dev/null --env-file=/dev/null run "$TRUSTED_TAIL_PATH" \
+          || echo "::warning::Run summary exited non-zero (non-fatal)"
+      env:
+        TRUSTED_TAIL_PATH: ${{ steps.prepare.outputs.review_run_summary_publisher_path }}
+        TRUSTED_TAIL_SHA256: ${{ steps.prepare.outputs.review_run_summary_publisher_sha256 }}
+        TRUSTED_RUNTIME_PATH: ${{ steps.prepare.outputs.review_runtime_path }}
+        TRUSTED_RUNTIME_SHA256: ${{ steps.prepare.outputs.review_runtime_sha256 }}
+        LD_AUDIT: ""
+        LD_LIBRARY_PATH: ""
+        LD_PRELOAD: ""
+        NODE_PATH: ""
+        BUN_OPTIONS: ""
+        NODE_OPTIONS: ""
+        ENV: ""
+        BASH_ENV: ""
+        RUNNER_TEMP: ${{ runner.temp }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        GITHUB_EVENT_NAME: ${{ github.event_name }}
+        GITHUB_EVENT_ACTION: ${{ github.event.action }}
+        GITHUB_RUN_ID: ${{ github.run_id }}
+        GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        SUMMARY_PR_NUMBER: ${{ steps.autoapprove_begin.outputs.pr_number || steps.prepare.outputs.pr_number || inputs.autoapprove_pr_number || github.event.pull_request.number || (github.event.issue.pull_request && github.event.issue.number) || '' }}
+        SUMMARY_HEAD_SHA: ${{ steps.autoapprove_begin.outputs.head_sha || steps.prepare.outputs.review_head_sha || github.event.pull_request.head.sha || '' }}
+        SUMMARY_BASE_SHA: ${{ steps.autoapprove_begin.outputs.base_sha || steps.prepare.outputs.review_base_sha || github.event.pull_request.base.sha || '' }}
+        SUMMARY_RUN_INPUT: ${{ inputs.run }}
+        SUMMARY_RUN_CAPABILITIES: ${{ steps.prepare.outputs.run_capabilities }}
+        SUMMARY_AUTOMATIC_APPROVE: ${{ inputs.automatic_approve }}
+        SUMMARY_AUTOAPPROVE_MANUAL: ${{ steps.prepare.outputs.autoapprove_manual == 'true' && 'true' || inputs.autoapprove_manual }}
+        SUMMARY_RUN_REASON: ${{ steps.prepare.outputs.run_reason }}
+        SUMMARY_RUN_CODE_REVIEW: ${{ steps.prepare.outputs.run_code_review }}
+        SUMMARY_REVIEW_HEAD_SHA: ${{ steps.prepare.outputs.review_head_sha }}
+        SUMMARY_REVIEW_BASE_SHA: ${{ steps.prepare.outputs.review_base_sha }}
+        SUMMARY_REVIEW_SECURITY_ONLY: ${{ steps.prepare.outputs.review_security_only }}
+        SUMMARY_REVIEW_INCREMENTAL_BASE_SHA: ${{ steps.prepare.outputs.review_incremental_base_sha }}
+        SUMMARY_REVIEW_SKIPPED: ${{ steps.prepare.outputs.review_skipped }}
+        SUMMARY_REVIEW_POSTED: ${{ steps.post_review.outputs.review_posted }}
+        SUMMARY_REVIEW_CLI_VERSION: ${{ steps.review_cli.outputs.review_cli_version }}
+        SUMMARY_PASS1_CONCLUSION: ${{ steps.droid.outputs.conclusion }}
+        SUMMARY_PASS1_SESSION_ID: ${{ steps.droid.outputs.session_id }}
+        SUMMARY_VALIDATOR_CONCLUSION: ${{ steps.droid_validator.outputs.conclusion }}
+        SUMMARY_VALIDATOR_SESSION_ID: ${{ steps.droid_validator.outputs.session_id }}
+        SUMMARY_AUTOAPPROVE_BEGIN_ACTION: ${{ steps.autoapprove_begin.outputs.action }}
+        SUMMARY_AUTOAPPROVE_OUTCOME: ${{ steps.autoapprove_settle.outputs.outcome || steps.autoapprove_begin.outputs.outcome }}
+        SUMMARY_AUTOAPPROVE_HEAD_SHA: ${{ steps.autoapprove_begin.outputs.head_sha }}
+        SUMMARY_AUTOAPPROVE_BASE_SHA: ${{ steps.autoapprove_begin.outputs.base_sha }}
+        SUMMARY_AUTOAPPROVE_DRY_RUN: ${{ inputs.autoapprove_dry_run }}
+        AUTOAPPROVE_RESULT_PATH: ${{ runner.temp }}/pr-risk/result.json

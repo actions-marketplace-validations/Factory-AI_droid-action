@@ -4,9 +4,18 @@ import path from "path";
 import { GITHUB_API_URL, GITHUB_SERVER_URL } from "../github/api/config";
 import type { GitHubContext } from "../github/context";
 import { isEntityContext } from "../github/context";
-import type { DroidRunType } from "../run-type";
+import { DroidRunType } from "../run-type";
 import { parsePrCommentKind } from "../github/operations/comments/common";
 import { Octokit } from "@octokit/rest";
+
+// Droid starts MCP servers in the repository checkout. Without these flags Bun
+// would load bunfig.toml (including preload scripts) and .env files from it
+// into a server process that holds a GitHub token.
+export const BUN_RUN_ARGS = [
+  "--config=/dev/null",
+  "--env-file=/dev/null",
+  "run",
+] as const;
 
 type PrepareConfigParams = {
   githubToken: string;
@@ -17,6 +26,12 @@ type PrepareConfigParams = {
   allowedTools: string[];
   mode: "tag";
   context: GitHubContext;
+  securityReportTarget?: {
+    sourceRevision: string;
+    branch: string;
+    baseBranch: string;
+    author: string;
+  };
 };
 
 async function checkActionsReadPermission(
@@ -107,7 +122,7 @@ export async function prepareMcpTools(
 
     baseMcpTools.mcpServers.github_comment = {
       command: "bun",
-      args: ["run", `${repoRoot}/src/mcp/github-comment-server.ts`],
+      args: [...BUN_RUN_ARGS, `${repoRoot}/src/mcp/github-comment-server.ts`],
       env: {
         GITHUB_TOKEN: githubToken,
         REPO_OWNER: owner,
@@ -134,7 +149,10 @@ export async function prepareMcpTools(
     if (isPullRequestRun && (hasGitHubMcpTools || hasInlineCommentTools)) {
       baseMcpTools.mcpServers.github_inline_comment = {
         command: "bun",
-        args: ["run", `${repoRoot}/src/mcp/github-inline-comment-server.ts`],
+        args: [
+          ...BUN_RUN_ARGS,
+          `${repoRoot}/src/mcp/github-inline-comment-server.ts`,
+        ],
         env: {
           GITHUB_TOKEN: githubToken,
           REPO_OWNER: owner,
@@ -166,7 +184,7 @@ export async function prepareMcpTools(
       }
       baseMcpTools.mcpServers.github_ci = {
         command: "bun",
-        args: ["run", `${repoRoot}/src/mcp/github-actions-server.ts`],
+        args: [...BUN_RUN_ARGS, `${repoRoot}/src/mcp/github-actions-server.ts`],
         env: {
           // Use workflow github token, not app token
           GITHUB_TOKEN: process.env.DEFAULT_WORKFLOW_TOKEN,
@@ -178,16 +196,32 @@ export async function prepareMcpTools(
       };
     }
 
-    if (isEntityContext(context) && context.isPR && hasGitHubPRTools) {
+    const reportTarget =
+      runType === DroidRunType.SecurityScan
+        ? params.securityReportTarget
+        : undefined;
+    if (
+      isEntityContext(context) &&
+      hasGitHubPRTools &&
+      (runType === DroidRunType.SecurityScan ? !!reportTarget : context.isPR)
+    ) {
       baseMcpTools.mcpServers.github_pr = {
         command: "bun",
-        args: ["run", `${repoRoot}/src/mcp/github-pr-server.ts`],
+        args: [...BUN_RUN_ARGS, `${repoRoot}/src/mcp/github-pr-server.ts`],
         env: {
           GITHUB_TOKEN: githubToken,
           REPO_OWNER: owner,
           REPO_NAME: repo,
-          PR_NUMBER: context.entityNumber?.toString() || "",
+          PR_NUMBER: reportTarget ? "" : context.entityNumber?.toString() || "",
           ...(runType && { DROID_EXEC_RUN_TYPE: runType }),
+          ...(reportTarget && {
+            SECURITY_REPORT_SOURCE_REVISION: reportTarget.sourceRevision,
+            SECURITY_REPORT_BRANCH: reportTarget.branch,
+            SECURITY_REPORT_BASE_BRANCH: reportTarget.baseBranch,
+            SECURITY_REPORT_AUTHOR: reportTarget.author,
+            SECURITY_REPORT_ACTOR: context.actor,
+            SECURITY_REPORT_TRIGGER_NUMBER: context.entityNumber.toString(),
+          }),
         },
       };
     }

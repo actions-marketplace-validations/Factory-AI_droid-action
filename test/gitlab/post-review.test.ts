@@ -524,8 +524,12 @@ describe("gitlab-post-review entrypoint", () => {
     "DROID_STATE_FILE",
     "REVIEW_VALIDATED_PATH",
     "REVIEW_POST_RESULTS_PATH",
+    "DROID_SINGLE_PASS",
+    "DROID_REVIEW_HEAD_SHA",
     "DROID_PROMPT_FILE",
     "CI_PROJECT_DIR",
+    "CI_PROJECT_ID",
+    "CI_MERGE_REQUEST_IID",
   ] as const;
 
   let tmpDir: string;
@@ -608,6 +612,8 @@ describe("gitlab-post-review entrypoint", () => {
     }
     process.env.GITLAB_TOKEN = "test-token";
     process.env.CI_API_V4_URL = "https://gitlab.example.com/api/v4";
+    process.env.CI_PROJECT_ID = "4242";
+    process.env.CI_MERGE_REQUEST_IID = "7";
     process.env.REVIEW_POST_RESULTS_PATH = path.join(
       tmpDir,
       "review_post_results.json",
@@ -703,6 +709,36 @@ describe("gitlab-post-review entrypoint", () => {
     expect(calls).toHaveLength(0);
   });
 
+  // The state file sits where the review passes can rewrite it, so it must
+  // never be able to point the post at another project or MR.
+  it("refuses to post when the state file names another project", async () => {
+    await writeState({ projectId: "9999" });
+    await writeValidated([approved()]);
+    stubFetch(posted);
+
+    await expect(postReviewRun()).rejects.toThrow(/project/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("refuses to post when the state file names another MR", async () => {
+    await writeState({ mrIid: 8 });
+    await writeValidated([approved()]);
+    stubFetch(posted);
+
+    await expect(postReviewRun()).rejects.toThrow(/MR !/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("refuses to post without CI_MERGE_REQUEST_IID", async () => {
+    delete process.env.CI_MERGE_REQUEST_IID;
+    await writeState();
+    await writeValidated([approved()]);
+    stubFetch(posted);
+
+    await expect(postReviewRun()).rejects.toThrow(/CI_MERGE_REQUEST_IID/);
+    expect(calls).toHaveLength(0);
+  });
+
   it("refuses an unexpanded $GITLAB_TOKEN before calling the API", async () => {
     // `variables: GITLAB_TOKEN: $GITLAB_TOKEN` is a circular reference that
     // GitLab hands to the job verbatim.
@@ -712,6 +748,27 @@ describe("gitlab-post-review entrypoint", () => {
     stubFetch(posted);
 
     await expect(postReviewRun()).rejects.toThrow(/unexpanded/i);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("enforces strict single-pass validation and headSha match when DROID_SINGLE_PASS=true", async () => {
+    const EXPECTED_HEAD = "0123456789abcdef0123456789abcdef01234567";
+    const STALE_HEAD = "fedcba9876543210fedcba9876543210fedcba98";
+    process.env.DROID_SINGLE_PASS = "true";
+    process.env.DROID_REVIEW_HEAD_SHA = EXPECTED_HEAD;
+    await writeState({ headSha: EXPECTED_HEAD, singlePass: true });
+    await fs.writeFile(
+      path.join(tmpDir, "review_validated.json"),
+      JSON.stringify({
+        version: 1,
+        meta: { headSha: STALE_HEAD },
+        results: [],
+        reviewSummary: { body: "LGTM" },
+      }),
+    );
+    stubFetch(posted);
+
+    await expect(postReviewRun()).rejects.toThrow(/headSha/i);
     expect(calls).toHaveLength(0);
   });
 });

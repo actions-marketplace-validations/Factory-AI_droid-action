@@ -3,14 +3,16 @@ export enum ReviewDepth {
   Deep = "deep",
 }
 
+// Tier aliases are resolved by the Droid CLI (installed fresh on every run),
+// so presets follow Factory's current recommendation without a new release.
 const SHALLOW_DEFAULTS = {
-  model: "glm-5.2",
+  model: "openai-latest-fast",
   reasoningEffort: undefined as string | undefined,
 };
 
 const DEEP_DEFAULTS = {
-  model: "gpt-5.6-sol",
-  reasoningEffort: "high" as string | undefined,
+  model: "openai-latest-balanced",
+  reasoningEffort: "medium" as string | undefined,
 };
 
 export const REVIEW_DEPTH_PRESETS: Record<
@@ -21,6 +23,17 @@ export const REVIEW_DEPTH_PRESETS: Record<
   [ReviewDepth.Deep]: DEEP_DEFAULTS,
 };
 
+/** Normalize action/environment input, not strict repository file policy. */
+export function normalizeReviewDepth(reviewDepth?: string): ReviewDepth {
+  const value = reviewDepth?.trim().toLowerCase();
+  const depth =
+    value === ReviewDepth.Shallow ? ReviewDepth.Shallow : ReviewDepth.Deep;
+  if (value && value !== ReviewDepth.Deep && value !== ReviewDepth.Shallow) {
+    console.warn("Unknown review_depth; falling back to deep.");
+  }
+  return depth;
+}
+
 /**
  * Resolve the effective review model and reasoning effort based on depth.
  * Explicit overrides (review_model, reasoning_effort) take priority over depth presets.
@@ -30,9 +43,8 @@ export function resolveReviewConfig(options?: {
   reasoningEffort?: string;
   reviewDepth?: string;
 }): { model: string; reasoningEffort: string | undefined } {
-  const depth = (options?.reviewDepth || ReviewDepth.Deep) as ReviewDepth;
   const defaults =
-    REVIEW_DEPTH_PRESETS[depth] ?? REVIEW_DEPTH_PRESETS[ReviewDepth.Shallow];
+    REVIEW_DEPTH_PRESETS[normalizeReviewDepth(options?.reviewDepth)];
 
   return {
     model: options?.reviewModel || defaults.model,

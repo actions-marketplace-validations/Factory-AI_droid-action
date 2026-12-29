@@ -2,11 +2,15 @@
 
 import * as core from "@actions/core";
 import { readFile } from "fs/promises";
-import { setupGitHubToken } from "../github/token";
 import { createOctokit } from "../github/api/client";
 import { parseGitHubContext, isEntityContext } from "../github/context";
 import { prepareReviewValidatorMode } from "../tag/commands/review-validator";
-import { DroidRunType, parseDroidRunType, setDroidRunType } from "../run-type";
+import { reviewConfigFromEnvironment } from "../core/review/config";
+import {
+  DroidRunType,
+  parsePrValidationRunType,
+  setDroidRunType,
+} from "../run-type";
 
 async function run() {
   try {
@@ -16,7 +20,14 @@ async function run() {
       throw new Error("prepare-validator requires a pull request context");
     }
     const runType =
-      parseDroidRunType(process.env.DROID_EXEC_RUN_TYPE) ?? DroidRunType.Review;
+      process.env.DROID_EXEC_RUN_TYPE === undefined
+        ? DroidRunType.Review
+        : parsePrValidationRunType(process.env.DROID_EXEC_RUN_TYPE);
+    if (!runType || runType === DroidRunType.SecurityScan) {
+      throw new Error(
+        "prepare-validator requires a trusted PR review run type",
+      );
+    }
     setDroidRunType(runType);
 
     // Validate that Pass 1 produced a valid candidates JSON file.
@@ -54,11 +65,22 @@ async function run() {
       }
     }
 
-    const githubToken = await setupGitHubToken();
+    // The token the action already holds for this run. Minting another one
+    // here would leave a second live token that nothing revokes.
+    const githubToken = process.env.GITHUB_TOKEN?.trim();
+    if (!githubToken) {
+      throw new Error("GITHUB_TOKEN is required for validator run");
+    }
+    core.setSecret(githubToken);
     const octokit = createOctokit(githubToken);
 
-    const trackingCommentId = Number(process.env.DROID_COMMENT_ID);
-    if (!trackingCommentId || Number.isNaN(trackingCommentId)) {
+    const trackingCommentId = Number(process.env.DROID_COMMENT_ID || 0);
+    // With review_summary off, preparation gives a new PR no summary comment.
+    if (
+      Number.isNaN(trackingCommentId) ||
+      (!trackingCommentId &&
+        reviewConfigFromEnvironment().review_summary !== "off")
+    ) {
       throw new Error("DROID_COMMENT_ID is required for validator run");
     }
     const result = await prepareReviewValidatorMode({
@@ -69,7 +91,6 @@ async function run() {
       runType,
     });
 
-    core.setOutput("github_token", githubToken);
     core.setOutput("validator_should_run", "true");
     if (result?.mcpTools) core.setOutput("mcp_tools", result.mcpTools);
   } catch (error) {

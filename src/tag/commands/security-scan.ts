@@ -21,6 +21,17 @@ type SecurityScanCommandOptions = {
   runType?: DroidRunType | null;
 };
 
+/** A full scan's model: SECURITY_MODEL, else REVIEW_MODEL, as policy allows. */
+export function securityScanModel() {
+  return applyModelPolicyFallback(
+    {
+      model:
+        process.env.SECURITY_MODEL?.trim() || process.env.REVIEW_MODEL?.trim(),
+    },
+    { flowLabel: "security scan", modelInputName: "security_model" },
+  );
+}
+
 export async function prepareSecurityScanMode({
   context,
   octokit,
@@ -41,6 +52,22 @@ export async function prepareSecurityScanMode({
 
   const date = new Date().toISOString().split("T")[0];
   const branchName = `droid/security-report-${date}`;
+  // Bind evidence to the repository's original revision before model execution.
+  const source = await octokit.rest.repos.getCommit({
+    owner: context.repository.owner,
+    repo: context.repository.repo,
+    ref: defaultBranch,
+  });
+  const sourceRevision = source.data.sha;
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(sourceRevision))
+    throw new Error("Security scan requires an immutable original revision");
+  const { viewer } = await octokit.graphql<{ viewer: { login: string } }>(
+    "query DroidSecurityReportAuthor { viewer { login } }",
+  );
+  if (!viewer?.login?.trim() || !context.actor.trim())
+    throw new Error(
+      "Security scan requires an authenticated report author and actor",
+    );
 
   const branchInfo = {
     baseBranch: defaultBranch,
@@ -53,9 +80,9 @@ export async function prepareSecurityScanMode({
     baseBranch: branchInfo.baseBranch,
     droidBranch: branchInfo.droidBranch,
     generatePrompt: (ctx) =>
-      generateSecurityReportPrompt(ctx, scanScope, branchName),
+      generateSecurityReportPrompt(ctx, scanScope, branchName, sourceRevision),
   });
-  // Signal that security skills should be installed
+  // The scan prompt uses skills that only the security-engineer plugin provides.
   core.setOutput("install_security_skills", "true");
 
   const rawUserArgs = process.env.DROID_ARGS || "";
@@ -71,6 +98,7 @@ export async function prepareSecurityScanMode({
     "LS",
     "Execute",
     "github_comment___update_droid_comment",
+    "github_pr___update_pr_description",
   ];
 
   const allowedTools = Array.from(
@@ -85,19 +113,18 @@ export async function prepareSecurityScanMode({
     allowedTools,
     mode: "tag",
     context,
+    securityReportTarget: {
+      sourceRevision,
+      branch: branchName,
+      baseBranch: defaultBranch,
+      author: viewer.login,
+    },
   });
 
   const droidArgParts: string[] = [];
   droidArgParts.push(`--enabled-tools "${allowedTools.join(",")}"`);
 
-  // Add model override if specified (prefer SECURITY_MODEL, fallback to REVIEW_MODEL)
-  const { model: securityModel, fallbackNote } = await applyModelPolicyFallback(
-    {
-      model:
-        process.env.SECURITY_MODEL?.trim() || process.env.REVIEW_MODEL?.trim(),
-    },
-    { flowLabel: "security scan", modelInputName: "security_model" },
-  );
+  const { model: securityModel, fallbackNote } = await securityScanModel();
   if (securityModel) {
     droidArgParts.push(`--model "${securityModel}"`);
   }

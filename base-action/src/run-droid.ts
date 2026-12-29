@@ -1,21 +1,89 @@
 import * as core from "@actions/core";
 import { exec, spawn } from "child_process";
 import { promisify } from "util";
-import { stat } from "fs/promises";
+import { rm, stat } from "fs/promises";
 import { parse as parseShellArgs } from "shell-quote";
 import { retryWithBackoff } from "./utils/retry";
 import {
   condenseInvalidModelError,
+  describeModelFallback,
+  getLegacyTierAliasModel,
+  getModelArg,
   isInvalidModelError,
   isModelPolicyError,
+  replaceModelArg,
   stripModelArgs,
 } from "./utils/model-policy-error";
+import { parseDroidErrorCode, type DroidErrorCode } from "./utils/error-codes";
 import {
   describeUsageLimitError,
   isUsageLimitError,
 } from "./utils/usage-limit-error";
+import { redactCredentials } from "./utils/redact-credentials";
 
 const execAsync = promisify(exec);
+
+// Variables Droid has no use for. The OIDC pair mints identity tokens for this
+// workflow, the runtime tokens reach the Actions cache and artifact services,
+// the file-command paths set environment variables, PATH entries and outputs
+// for later steps, and INPUT_* repeats this step's inputs, MCP server tokens
+// included. Withholding them keeps them out of anything Droid or a tool prints.
+// It is not a sandbox: Droid runs as the same user and can still read the
+// environment of the processes that started it.
+const WITHHELD_ENV_NAMES = new Set([
+  "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+  "ACTIONS_ID_TOKEN_REQUEST_URL",
+  "ACTIONS_RUNTIME_TOKEN",
+  "ACTIONS_RUNTIME_URL",
+  "ACTIONS_CACHE_URL",
+  "ACTIONS_RESULTS_URL",
+  "GITHUB_ENV",
+  "GITHUB_PATH",
+  "GITHUB_OUTPUT",
+  "GITHUB_STATE",
+  "GITHUB_STEP_SUMMARY",
+  "OVERRIDE_GITHUB_TOKEN",
+  "DEFAULT_WORKFLOW_TOKEN",
+  "WORKFLOW_GITHUB_TOKEN",
+]);
+
+export function buildDroidEnv(
+  base: NodeJS.ProcessEnv,
+  extra: Record<string, string>,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [name, value] of Object.entries(base)) {
+    if (
+      value === undefined ||
+      WITHHELD_ENV_NAMES.has(name) ||
+      name.startsWith("INPUT_") ||
+      name.startsWith("COMMAND_")
+    ) {
+      continue;
+    }
+    env[name] = value;
+  }
+  return { ...env, ...extra };
+}
+
+/**
+ * Removes MCP servers this run registered. `droid mcp add` stores each
+ * server's env, GitHub token included, in its config directory's mcp.json,
+ * where a later Droid run in the same job (the validator) would otherwise
+ * start them again and could read the token.
+ */
+async function unregisterMcpServers(names: readonly string[]): Promise<void> {
+  for (const name of names) {
+    try {
+      await execAsync(`droid mcp remove ${name}`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(
+        `Could not remove MCP server ${name}: ${redactEnvSecrets(message)}`,
+      );
+    }
+  }
+}
 
 /** Redact inline `--env KEY=value` secrets before logging a command string. */
 function redactEnvSecrets(text: string): string {
@@ -38,8 +106,9 @@ function sanitizeJsonOutput(
   showFullOutput: boolean,
 ): string | null {
   if (showFullOutput) {
-    // In full output mode, return the full JSON
-    return JSON.stringify(jsonObj, null, 2);
+    // Full output is the raw transcript, tool output included, and the job
+    // log is public on public repositories.
+    return redactCredentials(JSON.stringify(jsonObj, null, 2));
   }
 
   // In non-full-output mode, provide minimal safe output
@@ -68,6 +137,7 @@ function sanitizeJsonOutput(
         type: "result",
         subtype: jsonObj.subtype,
         is_error: jsonObj.is_error,
+        ...(jsonObj.error_code ? { error_code: jsonObj.error_code } : {}),
         duration_ms: jsonObj.duration_ms,
         num_turns: jsonObj.num_turns,
         total_cost_usd: jsonObj.total_cost_usd,
@@ -98,7 +168,20 @@ export type DroidOptions = {
   systemPrompt?: string;
   appendSystemPrompt?: string;
   showFullOutput?: string;
+  singlePassOutput?: string;
+  isolatedProfile?: { cwd: string; env: Record<string, string> };
 };
+
+export class IsolatedDroidError extends Error {
+  constructor(
+    message: string,
+    readonly exitCode: number,
+    readonly errorCode?: DroidErrorCode,
+  ) {
+    super(message);
+    this.name = "IsolatedDroidError";
+  }
+}
 
 type PreparedConfig = {
   droidArgs: string[];
@@ -155,6 +238,8 @@ export function createTurnCounter() {
 }
 
 export class MaxTurnsExceededError extends Error {
+  readonly errorCode: DroidErrorCode = "max_turns_exceeded";
+
   constructor(public readonly maxTurns: number) {
     super(
       `Droid Exec exceeded the maximum of ${maxTurns} turns and was stopped. ` +
@@ -170,8 +255,12 @@ export class MaxTurnsExceededError extends Error {
  * seconds cannot succeed; each retry only opens another failed session.
  */
 export class UsageLimitError extends Error {
+  readonly errorCode: DroidErrorCode = "usage_limit";
+
   constructor(detail: string) {
-    super(`Droid could not run because a usage limit was reached: ${detail}`);
+    super(
+      `Droid could not run because a usage limit was reached: ${redactCredentials(detail)}`,
+    );
     this.name = "UsageLimitError";
   }
 }
@@ -190,9 +279,48 @@ export function prepareRunConfig(
   // Parse and add user's custom Droid arguments
   if (options.droidArgs?.trim()) {
     const parsed = parseShellArgs(options.droidArgs);
-    const customArgs = parsed.filter(
-      (arg): arg is string => typeof arg === "string",
-    );
+    let customArgs: string[] = [];
+    for (const entry of parsed) {
+      if (typeof entry === "string") {
+        customArgs.push(entry);
+      } else if (
+        entry &&
+        typeof entry === "object" &&
+        "op" in entry &&
+        entry.op === "glob" &&
+        typeof entry.pattern === "string"
+      ) {
+        customArgs.push(entry.pattern);
+      }
+    }
+    if (options.singlePassOutput) {
+      // Single-pass relies on stream-json result events to surface exit-0
+      // errors, so strip caller output-format overrides here as defense in
+      // depth alongside argument preparation.
+      const filtered: string[] = [];
+      for (let i = 0; i < customArgs.length; i++) {
+        const token = customArgs[i]!;
+        if (token === "-o" || token === "--output-format") {
+          if (
+            i + 1 < customArgs.length &&
+            !customArgs[i + 1]!.startsWith("-")
+          ) {
+            i += 1;
+          }
+          continue;
+        }
+        if (
+          token.startsWith("--output-format=") ||
+          (token.startsWith("-o") &&
+            token.length > 2 &&
+            !token.startsWith("--"))
+        ) {
+          continue;
+        }
+        filtered.push(token);
+      }
+      customArgs = filtered;
+    }
     droidArgs.push(...customArgs);
   }
 
@@ -212,6 +340,7 @@ export function prepareRunConfig(
 }
 
 export async function runDroid(promptPath: string, options: DroidOptions) {
+  const registeredMcpServers: string[] = [];
   // If MCP tools config is provided, register servers via `droid mcp add` before running exec
   if (options.mcpTools && options.mcpTools.trim()) {
     try {
@@ -256,6 +385,7 @@ export async function runDroid(promptPath: string, options: DroidOptions) {
               },
               { maxAttempts: 3, initialDelayMs: 2000, maxDelayMs: 10000 },
             );
+            registeredMcpServers.push(name);
             console.log(`  ✓ Registered MCP server: ${name}`);
           } catch (e) {
             const message = e instanceof Error ? e.message : String(e);
@@ -269,6 +399,7 @@ export async function runDroid(promptPath: string, options: DroidOptions) {
       }
     } catch (e) {
       console.error("Failed to register MCP servers:", e);
+      await unregisterMcpServers(registeredMcpServers);
       // Don't continue without MCP if we were expecting it
       throw new Error(`MCP server registration failed: ${e}`);
     }
@@ -347,37 +478,58 @@ export async function runDroid(promptPath: string, options: DroidOptions) {
   // 5s then 10s delays).
   let lastExitCode = 1;
   let currentDroidArgs = config.droidArgs;
+  const requestedModel = getModelArg(config.droidArgs);
   let modelArgsStripped = false;
-  type ResultEvent = { is_error?: boolean; result?: string };
+  type ResultEvent = {
+    is_error?: boolean;
+    result?: string;
+  };
   let lastResultEvent: ResultEvent | null = null;
   // Fast client-side failures (e.g. an invalid --model value) print to
   // stderr and exit before any stream-json result event is emitted, so keep
   // a bounded tail of stderr as an error-message fallback.
   const STDERR_TAIL_LIMIT = 1500;
   let stderrTail = "";
+  // The CLI names a rejected --model on the first line of stderr, before a
+  // list of available models that can outgrow the tail.
+  let invalidModelSeen = false;
   // In stream-json mode a fatal agent-loop error (402 usage limit, 403 model
   // policy, provider outage) is reported as
-  // `{type:"error",source:"agent_loop",message}` before the process exits
-  // non-zero; there is no result event carrying it.
+  // `{type:"error",source:"agent_loop",message,error_code?}` before the
+  // process exits non-zero; there is no result event carrying it.
   let lastAgentLoopError: string | null = null;
+  let lastSessionId: string | undefined;
+  let lastCliError: string | null = null;
+  let lastErrorCode: DroidErrorCode | undefined;
   // Indirection defeats TS control-flow narrowing: the variables are only
   // assigned inside stream handler closures, so direct reads after the
   // retry loop would otherwise be narrowed to their initial values.
   const getLastResultEvent = (): ResultEvent | null => lastResultEvent;
   const getStderrTail = (): string => stderrTail;
+  const getInvalidModelSeen = (): boolean => invalidModelSeen;
   const getLastAgentLoopError = (): string | null => lastAgentLoopError;
+  const getLastSessionId = (): string | undefined => lastSessionId;
+  const getLastCliError = (): string | null => lastCliError;
+  const getLastErrorCode = (): DroidErrorCode | undefined => lastErrorCode;
 
-  const runDroidOnce = (): Promise<number> => {
+  const runDroidOnce = async (): Promise<number> => {
+    if (options.singlePassOutput) {
+      await rm(options.singlePassOutput, { force: true });
+    }
+    lastResultEvent = null;
     stderrTail = "";
+    invalidModelSeen = false;
     lastAgentLoopError = null;
+    lastSessionId = undefined;
+    lastCliError = null;
+    lastErrorCode = undefined;
     const turns = createTurnCounter();
     let turnLimitHit = false;
     const droidProcess = spawn(droidExecutable, currentDroidArgs, {
       stdio: ["ignore", "pipe", "pipe"],
-      env: {
-        ...process.env,
-        ...config.env,
-      },
+      env:
+        options.isolatedProfile?.env ?? buildDroidEnv(process.env, config.env),
+      ...(options.isolatedProfile ? { cwd: options.isolatedProfile.cwd } : {}),
     });
 
     const stopForTurnLimit = () => {
@@ -396,10 +548,27 @@ export async function runDroid(promptPath: string, options: DroidOptions) {
       forceKill.unref();
     };
 
-    droidProcess.stderr.on("data", (data) => {
-      const text = data.toString();
+    const writeStderr = (chunk: string): void => {
+      const text = redactCredentials(chunk);
       process.stderr.write(text);
       stderrTail = (stderrTail + text).slice(-STDERR_TAIL_LIMIT);
+      invalidModelSeen ||= isInvalidModelError(text);
+    };
+    // Redact whole lines so a credential split across two chunks still matches.
+    let stderrBuffer = "";
+    droidProcess.stderr.on("data", (data) => {
+      stderrBuffer += data.toString();
+      const end = stderrBuffer.lastIndexOf("\n");
+      if (end === -1) return;
+      writeStderr(stderrBuffer.slice(0, end + 1));
+      stderrBuffer = stderrBuffer.slice(end + 1);
+    });
+
+    droidProcess.stderr.on("end", () => {
+      if (stderrBuffer) {
+        writeStderr(stderrBuffer);
+        stderrBuffer = "";
+      }
     });
 
     droidProcess.stderr.on("error", (error) => {
@@ -425,7 +594,8 @@ export async function runDroid(promptPath: string, options: DroidOptions) {
             typeof detectedSessionId === "string" &&
             detectedSessionId.trim()
           ) {
-            sessionId = detectedSessionId;
+            sessionId = detectedSessionId.trim();
+            lastSessionId = sessionId;
             console.log(`Detected Droid session: ${sessionId}`);
           }
         }
@@ -434,21 +604,53 @@ export async function runDroid(promptPath: string, options: DroidOptions) {
           parsed !== null &&
           parsed.type === "result"
         ) {
+          const parsedCode = parseDroidErrorCode(parsed.error_code);
           lastResultEvent = {
             is_error: parsed.is_error === true,
             result:
               typeof parsed.result === "string" ? parsed.result : undefined,
           };
+          if (parsed.is_error === true) {
+            if (parsedCode) {
+              lastErrorCode = parsedCode;
+            }
+          } else {
+            lastErrorCode = undefined;
+            lastAgentLoopError = null;
+            lastCliError = null;
+          }
         }
         if (
           typeof parsed === "object" &&
           parsed !== null &&
-          parsed.type === "error" &&
-          parsed.source === "agent_loop" &&
-          typeof parsed.message === "string" &&
-          parsed.message.trim()
+          parsed.type === "completion"
         ) {
-          lastAgentLoopError = parsed.message;
+          lastErrorCode = undefined;
+          lastAgentLoopError = null;
+          lastCliError = null;
+        }
+        if (
+          typeof parsed === "object" &&
+          parsed !== null &&
+          parsed.type === "error"
+        ) {
+          const parsedCode = parseDroidErrorCode(parsed.error_code);
+          if (parsedCode) {
+            lastErrorCode = parsedCode;
+          }
+          if (
+            parsed.source === "agent_loop" &&
+            typeof parsed.message === "string" &&
+            parsed.message.trim()
+          ) {
+            lastAgentLoopError = parsed.message;
+          } else if (
+            parsed.source === "cli" &&
+            typeof parsed.message === "string" &&
+            parsed.message.trim()
+          ) {
+            lastCliError = parsed.message;
+          }
         }
         if (
           maxTurns !== null &&
@@ -465,7 +667,7 @@ export async function runDroid(promptPath: string, options: DroidOptions) {
       } catch {
         // Not a JSON object
         if (showFullOutput) {
-          process.stdout.write(`${line}\n`);
+          process.stdout.write(`${redactCredentials(line)}\n`);
         }
         // In non-full-output mode, suppress non-JSON output
       }
@@ -499,6 +701,16 @@ export async function runDroid(promptPath: string, options: DroidOptions) {
           reject(new MaxTurnsExceededError(maxTurns!));
           return;
         }
+        if (
+          options.singlePassOutput &&
+          (code === null ||
+            getLastResultEvent()?.is_error ||
+            (!getLastResultEvent() &&
+              (getLastAgentLoopError() !== null || getLastCliError() !== null)))
+        ) {
+          resolve(code || 1);
+          return;
+        }
         resolve(code || 0);
       });
 
@@ -519,6 +731,21 @@ export async function runDroid(promptPath: string, options: DroidOptions) {
       async () => {
         try {
           lastExitCode = await runDroidOnce();
+          // A CLI that predates tier aliases rejects them before doing any
+          // work; rerun right away with the equivalent concrete model so the
+          // review keeps its tier and the user sees no fallback note.
+          const currentModel = getModelArg(currentDroidArgs);
+          const legacyModel = getLegacyTierAliasModel(currentModel);
+          const tierErrorCode = getLastErrorCode();
+          const tierInvalidModel =
+            tierErrorCode === "invalid_model" || getInvalidModelSeen();
+          if (lastExitCode !== 0 && legacyModel && tierInvalidModel) {
+            console.log(
+              `The installed Droid CLI does not recognize the tier alias ${currentModel}; using ${legacyModel}`,
+            );
+            currentDroidArgs = replaceModelArg(currentDroidArgs, legacyModel);
+            lastExitCode = await runDroidOnce();
+          }
         } catch (error) {
           if (error instanceof MaxTurnsExceededError) {
             turnCapError = error;
@@ -528,10 +755,19 @@ export async function runDroid(promptPath: string, options: DroidOptions) {
         }
         if (lastExitCode !== 0) {
           console.log(`Droid Exec exited with code ${lastExitCode}`);
+          const errorCode = getLastErrorCode();
           const agentLoopError = getLastAgentLoopError();
-          if (isUsageLimitError(agentLoopError)) {
+          const resultEvent = getLastResultEvent();
+          const usageLimited =
+            errorCode === "usage_limit" || isUsageLimitError(agentLoopError);
+          if (usageLimited) {
+            const detailSource =
+              agentLoopError ||
+              (resultEvent?.is_error ? resultEvent.result : undefined) ||
+              getLastCliError() ||
+              getStderrTail();
             usageLimitError = new UsageLimitError(
-              describeUsageLimitError(agentLoopError!),
+              describeUsageLimitError(detailSource),
             );
             throw usageLimitError;
           }
@@ -539,12 +775,14 @@ export async function runDroid(promptPath: string, options: DroidOptions) {
           // (blocked by the org's model policy, or not a recognized model
           // id), retry without --model so droid exec falls back to the
           // organization's default model.
-          const resultEvent = getLastResultEvent();
           const policyBlocked =
+            errorCode === "model_policy_blocked" ||
             (resultEvent?.is_error === true &&
               isModelPolicyError(resultEvent.result)) ||
-            isModelPolicyError(agentLoopError);
-          const invalidModel = isInvalidModelError(getStderrTail());
+            isModelPolicyError(agentLoopError) ||
+            isModelPolicyError(getStderrTail());
+          const invalidModel =
+            errorCode === "invalid_model" || getInvalidModelSeen();
           if (
             !modelArgsStripped &&
             (policyBlocked || invalidModel) &&
@@ -558,14 +796,12 @@ export async function runDroid(promptPath: string, options: DroidOptions) {
               ? "is not allowed by your organization's model policy"
               : "is not a recognized model id";
             console.warn(
-              `The requested model ${reason}; retrying with the organization's default model`,
+              `The requested model${requestedModel ? ` ${requestedModel}` : ""} ${reason}; retrying with the organization's default model`,
             );
             core.setOutput(
               "model_fallback_note",
-              `The requested model ${reason}, so Droid retried with your organization's default model. ` +
-                "Set the model input (e.g. `review_model`) to an " +
-                "[available model](https://docs.factory.ai/models) approved " +
-                "by your organization to control which model is used.",
+              // Name what the workflow asked for, not a tier-alias stand-in.
+              describeModelFallback({ policyBlocked, model: requestedModel }),
             );
           }
           throw new Error(`Droid Exec exited with code ${lastExitCode}`);
@@ -585,9 +821,15 @@ export async function runDroid(promptPath: string, options: DroidOptions) {
           ),
       },
     );
+    await unregisterMcpServers(registeredMcpServers);
+    const finalSessionId = getLastSessionId();
+    if (finalSessionId) {
+      core.setOutput("session_id", finalSessionId);
+    }
     core.setOutput("conclusion", "success");
     return;
   } catch (_) {
+    await unregisterMcpServers(registeredMcpServers);
     const capError = getTurnCapError();
     const limitError = getUsageLimitError();
     if (!capError && !limitError) {
@@ -597,7 +839,8 @@ export async function runDroid(promptPath: string, options: DroidOptions) {
       );
     }
     const finalResultEvent = getLastResultEvent();
-    const finalAgentLoopError = getLastAgentLoopError()?.trim();
+    const finalStreamError =
+      getLastAgentLoopError()?.trim() || getLastCliError()?.trim();
     let finalStderrTail = getStderrTail().trim();
     if (isInvalidModelError(finalStderrTail)) {
       finalStderrTail = condenseInvalidModelError(finalStderrTail);
@@ -608,18 +851,31 @@ export async function runDroid(promptPath: string, options: DroidOptions) {
         ? limitError.message
         : finalResultEvent?.is_error && finalResultEvent.result?.trim()
           ? finalResultEvent.result.trim()
-          : finalAgentLoopError
-            ? finalAgentLoopError
+          : finalStreamError
+            ? finalStreamError
             : finalStderrTail
               ? `Droid Exec exited with code ${lastExitCode}:\n${finalStderrTail}`
               : `Droid Exec exited with code ${lastExitCode}`;
+    // The error message is posted to the pull request.
+    const redactedErrorMessage = redactCredentials(rawErrorMessage);
     const errorMessage =
-      rawErrorMessage.length > 2000
-        ? `${rawErrorMessage.slice(0, 2000)}…`
-        : rawErrorMessage;
+      redactedErrorMessage.length > 2000
+        ? `${redactedErrorMessage.slice(0, 2000)}…`
+        : redactedErrorMessage;
+    const finalErrorCode: DroidErrorCode | undefined =
+      capError?.errorCode ?? limitError?.errorCode ?? getLastErrorCode();
     console.error(`Droid Exec failed: ${errorMessage}`);
+    const finalSessionId = getLastSessionId();
+    if (finalSessionId) {
+      core.setOutput("session_id", finalSessionId);
+    }
+    if (finalErrorCode) {
+      core.setOutput("error_code", finalErrorCode);
+    }
     core.setOutput("error_message", errorMessage);
     core.setOutput("conclusion", "failure");
+    if (options.isolatedProfile)
+      throw new IsolatedDroidError(errorMessage, lastExitCode, finalErrorCode);
     process.exit(lastExitCode);
   }
 }

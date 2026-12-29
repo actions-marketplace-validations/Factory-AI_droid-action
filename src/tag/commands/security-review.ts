@@ -1,11 +1,10 @@
 import * as core from "@actions/core";
-import { execSync } from "child_process";
 import type { GitHubContext } from "../../github/context";
 import { fetchPRBranchData } from "../../github/data/pr-fetcher";
+import { preparePullRequestHead } from "../../github/data/pr-checkout";
 import { computeReviewArtifacts } from "../../github/data/review-artifacts";
 import { createPrompt } from "../../create-prompt";
 import { prepareMcpTools } from "../../mcp/install-mcp-server";
-import { createInitialComment } from "../../github/operations/comments/create-initial";
 import { normalizeDroidArgs, parseAllowedTools } from "../../utils/parse-tools";
 import { isEntityContext } from "../../github/context";
 import { generateSecurityCandidatesPrompt } from "../../create-prompt/templates/security-review-prompt";
@@ -15,6 +14,15 @@ import { applyModelPolicyFallback } from "../../utils/model-policy";
 import { resolveReviewConfig } from "../../utils/review-depth";
 import { assertDroidRunType, DroidRunType } from "../../run-type";
 import { githubReviewSessionTagArg } from "../../utils/review-session-tag";
+import { isManualReviewRequest } from "../../github/utils/review-intent";
+import {
+  prepareReviewLifecycle,
+  readReviewLifecycle,
+} from "../../github/operations/review-lifecycle";
+import {
+  automaticReviewSkipReason,
+  reviewConfigFromEnvironment,
+} from "../../core/review/config";
 
 type SecurityReviewCommandOptions = {
   context: GitHubContext;
@@ -22,6 +30,7 @@ type SecurityReviewCommandOptions = {
   githubToken: string;
   trackingCommentId?: number;
   runType?: DroidRunType | null;
+  skipReason?: string;
 };
 
 export async function prepareSecurityReviewMode({
@@ -30,6 +39,7 @@ export async function prepareSecurityReviewMode({
   githubToken,
   trackingCommentId,
   runType = DroidRunType.SecurityReview,
+  skipReason: skipReasonOverride,
 }: SecurityReviewCommandOptions): Promise<PrepareResult> {
   if (!isEntityContext(context)) {
     throw new Error("Security review command requires an entity event context");
@@ -42,10 +52,6 @@ export async function prepareSecurityReviewMode({
   }
   assertDroidRunType(runType, DroidRunType.SecurityReview);
 
-  const commentId =
-    trackingCommentId ??
-    (await createInitialComment(octokit.rest, context, "security", runType)).id;
-
   const prData = await fetchPRBranchData({
     octokits: octokit,
     repository: context.repository,
@@ -57,27 +63,45 @@ export async function prepareSecurityReviewMode({
     droidBranch: undefined,
     currentBranch: prData.headRefName,
   };
-
-  // Checkout the PR branch before computing diff
-  console.log(
-    `Checking out PR #${context.entityNumber} branch for diff computation...`,
-  );
-  try {
-    execSync("git reset --hard HEAD", { encoding: "utf8", stdio: "pipe" });
-    execSync(`gh pr checkout ${context.entityNumber}`, {
-      encoding: "utf8",
-      stdio: "pipe",
-      env: { ...process.env, GH_TOKEN: githubToken },
+  const config = context.inputs.reviewConfig ?? reviewConfigFromEnvironment();
+  const draft =
+    "pull_request" in context.payload && context.payload.pull_request.draft;
+  const skipReason =
+    skipReasonOverride ??
+    automaticReviewSkipReason({
+      config,
+      draft: !!draft,
+      eventAction: context.eventAction,
+      manual: isManualReviewRequest(context, "security"),
     });
-    console.log(
-      `Successfully checked out PR branch: ${execSync("git rev-parse --abbrev-ref HEAD", { encoding: "utf8" }).trim()}`,
-    );
-  } catch (e) {
-    console.error(`Failed to checkout PR branch: ${e}`);
-    throw new Error(
-      `Failed to checkout PR #${context.entityNumber} branch for security review`,
-    );
+  const lifecycle = await prepareReviewLifecycle({
+    octokit,
+    context,
+    headSha: prData.headRefOid,
+    trackingCommentId,
+    securityOnly: true,
+    full: isManualReviewRequest(context, "security"),
+    skipReason: skipReason ?? undefined,
+  });
+  const commentId = lifecycle.commentId;
+  if (lifecycle.skipReason) {
+    core.setOutput("run_code_review", "false");
+    core.setOutput("run_security_review", "false");
+    core.setOutput("steward_skipped", "true");
+    return {
+      skipped: true,
+      reason: lifecycle.skipReason,
+      commentId,
+      branchInfo,
+      mcpTools: "",
+    };
   }
+
+  const headRevision = await preparePullRequestHead({
+    prNumber: context.entityNumber,
+    isFork: prData.isFork,
+    githubToken,
+  });
 
   // Pre-compute review artifacts (diff, existing comments, and PR description)
   const tempDir = process.env.RUNNER_TEMP || "/tmp";
@@ -91,8 +115,25 @@ export async function prepareSecurityReviewMode({
     title: prData.title,
     body: prData.body,
     githubToken,
+    headRevision,
+    incrementalBaseSha: lifecycle.incrementalBaseSha,
+    reviewBaseSha: process.env.REVIEW_BASE_SHA,
+    priorSummary: lifecycle,
   });
 
+  const artifactSkip = (await readReviewLifecycle())?.skipReason;
+  if (artifactSkip) {
+    core.setOutput("run_code_review", "false");
+    core.setOutput("run_security_review", "false");
+    core.setOutput("steward_skipped", "true");
+    return {
+      skipped: true,
+      reason: artifactSkip,
+      commentId,
+      branchInfo,
+      mcpTools: "",
+    };
+  }
   await createPrompt({
     githubContext: context,
     commentId,
@@ -101,11 +142,12 @@ export async function prepareSecurityReviewMode({
     prBranchData: {
       headRefName: prData.headRefName,
       headRefOid: prData.headRefOid,
+      isFork: prData.isFork,
+      headRevision,
     },
     generatePrompt: generateSecurityCandidatesPrompt,
     reviewArtifacts,
   });
-  core.setOutput("install_security_skills", "true");
 
   const rawUserArgs = process.env.DROID_ARGS || "";
   const normalizedUserArgs = normalizeDroidArgs(rawUserArgs);
@@ -178,6 +220,9 @@ export async function prepareSecurityReviewMode({
     },
     { flowLabel: "security review", modelInputName: "security_model" },
   );
+  core.setOutput("review_model", securityModel || "auto");
+  core.setOutput("review_reasoning_effort", reasoningEffort || "default");
+
   if (securityModel) {
     droidArgParts.push(`--model "${securityModel}"`);
   }

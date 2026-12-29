@@ -11,6 +11,27 @@ const stepById = (action: any, id: string): any =>
   action.runs.steps.find((step: any) => step.id === id);
 
 describe("review safety wiring", () => {
+  for (const relativePath of ["action.yml", "prepare/action.yml"]) {
+    it(`forwards the security choice to preparation in ${relativePath}`, () => {
+      const action = loadAction(relativePath);
+
+      expect(stepById(action, "prepare").env.AUTOMATIC_SECURITY_REVIEW).toBe(
+        "${{ inputs.automatic_security_review }}",
+      );
+    });
+  }
+
+  it("uses the actual security result when updating the final comment", () => {
+    const action = loadAction("action.yml");
+    const updateComment = action.runs.steps.find(
+      (step: any) => step.name === "Update comment with job link",
+    );
+
+    expect(updateComment.env.AUTOMATIC_SECURITY_REVIEW).toBe(
+      "${{ steps.prepare.outputs.run_security_review }}",
+    );
+  });
+
   it("wires candidate/validator caps and deterministic posting in the main action", () => {
     const action = loadAction("action.yml");
 
@@ -23,7 +44,10 @@ describe("review safety wiring", () => {
       "review_validator_max_turns",
     );
     expect(stepById(action, "post_review").run).toContain(
-      "github-post-review.ts",
+      '"$REVIEW_PUBLISHER_PATH"',
+    );
+    expect(stepById(action, "post_review").env.REVIEW_PUBLISHER_PATH).toBe(
+      "${{ steps.prepare.outputs.review_post_publisher_path }}",
     );
     expect(stepById(action, "post_review").env.REVIEW_VALIDATED_PATH).toContain(
       "review_validated_path",
@@ -54,7 +78,10 @@ describe("review safety wiring", () => {
         "validator_max_turns",
       );
       expect(stepById(action, "post_review").run).toContain(
-        "github-post-review.ts",
+        '"$REVIEW_PUBLISHER_PATH"',
+      );
+      expect(stepById(action, "post_review").env.REVIEW_PUBLISHER_PATH).toBe(
+        "${{ steps.prompt.outputs.review_post_publisher_path }}",
       );
       expect(action.outputs.conclusion.value).toContain("post_review");
     });
@@ -66,6 +93,24 @@ describe("review safety wiring", () => {
         "GITHUB_TOKEN",
       );
       expect(stepById(action, "post_review").env.GITHUB_TOKEN).toBeDefined();
+    });
+  }
+
+  // The post step finishes the review summary, which shows the note.
+  for (const relativePath of [
+    "action.yml",
+    "review/action.yml",
+    "security/action.yml",
+  ]) {
+    it(`gives the post step the model-policy fallback note in ${relativePath}`, () => {
+      const step = stepById(loadAction(relativePath), "post_review");
+
+      expect(step.run).toContain(
+        'MODEL_FALLBACK_NOTE="${MODEL_FALLBACK_NOTE:-}"',
+      );
+      expect(step.env.MODEL_FALLBACK_NOTE).toContain(
+        "outputs.model_fallback_note",
+      );
     });
   }
 

@@ -23,10 +23,10 @@ import {
 import { checksInScope, describeChecks } from "./scope";
 import type { FailedCheck } from "./scope";
 import type { PrepareResult } from "../prepare/types";
+import { DROID_APP_BOT_ID } from "../github/bot-identity";
 
 export const STEWARD_RUN_MARKER_PREFIX = "<!-- ci-steward:run=";
 const STEWARD_BUDGET_MARKER = "<!-- ci-steward:budget-exhausted -->";
-const DROID_APP_BOT_ID = 209825114;
 
 // Every namespaced entry here must be backed by an MCP server that
 // prepareMcpTools actually installs for a workflow_run context, or the CLI
@@ -55,9 +55,8 @@ export type StewardComment = {
   user?: { id?: number; type?: string } | null;
 };
 
-// A pull request author commenting from a normal account is type "User", so
-// requiring a bot author removes the ability to plant or reset the budget
-// from outside the app.
+// Prefer the Factory Droid App ID, but keep the generic Bot fallback for
+// comments made by custom GitHub Apps or tokens.
 export function isDroidAuthored(comment: StewardComment): boolean {
   return comment.user?.id === DROID_APP_BOT_ID || comment.user?.type === "Bot";
 }
@@ -376,6 +375,13 @@ export async function prepareStewardMode(
   core.exportVariable("STEWARD_BASE_SHA", pr.headSha);
   core.exportVariable(
     "STEWARD_PROTECTED_PATHS",
+    config.fix.protected_paths.join("\n"),
+  );
+  // Bind the post-run guard to preparation outputs, not model-writable env.
+  core.setOutput("steward_run_marker", runMarker);
+  core.setOutput("steward_base_sha", pr.headSha);
+  core.setOutput(
+    "steward_protected_paths",
     config.fix.protected_paths.join("\n"),
   );
 

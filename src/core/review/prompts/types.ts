@@ -1,3 +1,5 @@
+import type { ReviewUxConfig } from "../config";
+
 /**
  * Shared types for the platform-agnostic review prompts.
  *
@@ -45,6 +47,10 @@ export interface ReviewTerminology {
   lineFieldDescription: string;
   /** Free-form blurb listing mutation tools/APIs the candidates pass MUST NOT use */
   mutationToolForbiddance: string;
+  /** Adapter-specific instructions for decoding prior-finding records. */
+  priorFindingsFormatInstructions?: string;
+  /** Adapter-specific reference to eligible prior rows in the validator. */
+  changedFindingsReference?: string;
 
   // The fields below only apply to `postingMode: "tool"` (the agent posts
   // its own findings through MCP). File-posting adapters leave them undefined.
@@ -76,6 +82,30 @@ export interface ReviewTerminology {
  */
 export type ReviewPostingMode = "tool" | "file";
 
+export type ReviewPromptSettings = {
+  depth: ReviewUxConfig["review_depth"];
+  diagram: ReviewUxConfig["review_diagram"];
+  effort: ReviewUxConfig["review_effort"];
+  suggestReviewers: ReviewUxConfig["review_suggest_reviewers"];
+  preMergeChecks: ReviewUxConfig["review_pre_merge_checks"];
+  ignorePaths: ReviewUxConfig["review_ignore_paths"];
+  severityThreshold: ReviewUxConfig["review_severity_threshold"];
+  securitySeverityThreshold: ReviewUxConfig["security_severity_threshold"];
+  securityBlockOnCritical: ReviewUxConfig["security_block_on_critical"];
+  securityBlockOnHigh: ReviewUxConfig["security_block_on_high"];
+};
+
+/** Model-owned settings; callers may explicitly omit runtime-only policy. */
+export type ModelReviewPromptSettings = Pick<
+  ReviewPromptSettings,
+  | "depth"
+  | "diagram"
+  | "effort"
+  | "ignorePaths"
+  | "severityThreshold"
+  | "securitySeverityThreshold"
+>;
+
 export interface ReviewPromptContext {
   terminology: ReviewTerminology;
   /** PR number / MR IID */
@@ -103,4 +133,25 @@ export interface ReviewPromptContext {
   includeSuggestions: boolean;
   /** Spawn security-reviewer subagent during Pass 1 (candidates only) */
   securityReviewEnabled: boolean;
+  /** Where the change's code is (or is not) available, e.g. for a fork PR that is not checked out */
+  sourceNote?: string;
+  /** Effective trusted config, resolved before model execution. */
+  reviewSettings?: ReviewPromptSettings | ModelReviewPromptSettings;
+  /** Optional trusted prior-review manifest; absence is valid on the first run. */
+  priorFindingsPath?: string;
+  /** The repository's own review guidelines, when it has any */
+  repoGuidelines?: RepoReviewGuidelines;
+}
+
+/**
+ * A repository's review guidelines, read from its `review-guidelines`
+ * skill by the pipeline so the prompt can carry them verbatim.
+ */
+export interface RepoReviewGuidelines {
+  /** Human-readable origin, e.g. ".factory/skills/review-guidelines/SKILL.md@main" */
+  source: string;
+  /** Guidelines text with the skill frontmatter removed */
+  body: string;
+  /** On-disk copy of `body`, for guidelines too long to inline */
+  path: string;
 }
